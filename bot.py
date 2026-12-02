@@ -821,7 +821,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if ok_n:
             kb = InlineKeyboardMarkup(
                 list(kb.inline_keyboard)
-                + [[InlineKeyboardButton("↩️ Отменить всю пачку",
+                + [[InlineKeyboardButton("↩️ Отменить последнее добавленное сообщение",
                                          callback_data=f"rev|undob|{batch}")]])
         chunks = chunk_lines([head, ""] + out + ["", foot])
         for i, c in enumerate(chunks):

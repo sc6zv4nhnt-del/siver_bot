@@ -74,7 +74,7 @@ BIG_VOLUME_L = 100   # без единиц измерения число >= 100 
 ITEM_RE = re.compile(r"^(.*?)\s*(\d*\.\d+|\d+)\s*(мл|ml|л|l|литр\w*)?$", re.IGNORECASE)
 
 def parse_item(text: str):
-    """'лаб 50 11,3' -> ('лаб 50', 11.3). Объём в литрах, последнее число."""
+    """'лаб 50 11,3' -> ('лаб 50', 11.3). Объём указывай в литрах! Последнее должно стоять число."""
     t = re.sub(r"(?<=\d);(?=\d)", ".", text)      # «0;4» -> «0.4»
     t = t.replace(",", ".").strip()
     m = ITEM_RE.match(t)
@@ -119,11 +119,8 @@ LAT2CYR = str.maketrans({
     "o": "о", "p": "п", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
     "v": "в", "w": "в", "x": "кс", "y": "й", "z": "з",
 })
-
-# ручные синонимы: как люди пишут -> как считаем (уже в «каноничном» виде).
-# Сюда можно дописывать свои сокращения.
 SYNONYMS = {
-    "лав": "лаб",    # «лаb» с латинской b
+    "лав": "лаб",
 }
 
 def _norm_token(t: str) -> str:
@@ -291,7 +288,7 @@ def merge_session(sess) -> int:
     return len(old) - len(merged)
 
 def suspicious(sess):
-    """Позиции с короткими названиями вне словаря — вероятно аббревиатуры."""
+    """Позиции с короткими названиями вне словаря - вероятно аббревиатуры."""
     out = []
     for it in sess.get("items", {}).values():
         letters = re.sub(r"[^a-zа-яё]", "", it["name"].lower())
@@ -303,7 +300,7 @@ def suspicious(sess):
 
 def serving_text(name: str) -> str:
     c = COCKTAILS[name]
-    lines = [f"{c.get('emoji', '🍸')} {name} — на порцию", ""]
+    lines = [f"{c.get('emoji', '🍸')} {name} - на один бокал", ""]
     serving = c.get("serving")
     if not serving:
         lines.append(EMPTY_CARD)
@@ -330,7 +327,7 @@ def recipe_text(name: str, ml: float) -> str:
         lines.append(f"• {i['name']}: {fmt_amount(amt, i['unit'])}")
     if base and abs(total - ml) > ml * 0.005:
         lines += ["", f"⚠️ Сумма ингредиентов {fmt_amount(total, 'мл')} "
-                      f"не равна объёму {fmt_amount(ml, 'мл')} — проверьте рецепт"]
+                      f"не равна объёму {fmt_amount(ml, 'мл')} - забей хуй"]
     if c.get("note"):
         lines += ["", c["note"]]
     return "\n".join(lines)
@@ -373,7 +370,7 @@ def session_text(sess, title: str) -> str:
     items = session_items(sess)
     lines = [f"📋 {title}", f"Начата: {sess.get('started_at', '—')} · {sess.get('started_by', '—')}"]
     if not items:
-        lines += ["", "Пока ни одной позиции."]
+        lines += ["", "Пока нет ни одной позиции."]
         return "\n".join(lines)
     lines.append("")
     for i in items:
@@ -407,7 +404,7 @@ async def send_report(ctx, sess, sid: str):
     sus = suspicious(sess)
     if sus:
         text += ("\n\n❓ Похоже на аббревиатуры, их нет в словаре: " + ", ".join(sus) +
-                 "\nСклеить: /alias ДМ = Джин на малине")
+                 "\nЧтобы совместить позиции: /alias ДМ = Джин на малине")
     text += f"\nЗакрыта: {sess.get('closed_at', '—')} · {sess.get('closed_by', '—')}"
     if len(text) > 3800:
         text = text[:3800] + "\n…(полный список в файле)"
@@ -425,7 +422,7 @@ async def send_report(ctx, sess, sid: str):
 
 BTN_COCKTAILS = "🍹 Коктейли"
 BTN_CALC = "🧮 Калькулятор премиксов"
-BTN_REV = "📋 Ревизия"
+BTN_REV = "💀 Ревизия"
 
 def main_reply_kb():
     return ReplyKeyboardMarkup(
@@ -490,9 +487,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if err:
         await update.message.reply_text(
             f"Ошибка в cocktails.json:\n{err}\n\nИспользую прошлую версию рецептов.")
-    await update.message.reply_text(
-        f"Коктейлей в базе: {len(COCKTAILS)} 👇",
-        reply_markup=main_reply_kb())
+    await update.message.reply_text
     await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
 
 async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

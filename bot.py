@@ -423,6 +423,7 @@ async def send_report(ctx, sess, sid: str):
 BTN_COCKTAILS = "🍹 Коктейли"
 BTN_CALC = "🧮 Калькулятор премиксов"
 BTN_REV = "💀 Ревизия"
+BTN_NASTOYKI = "Пока не готово"
 
 def main_reply_kb():
     return ReplyKeyboardMarkup(
@@ -430,6 +431,7 @@ def main_reply_kb():
             [KeyboardButton(BTN_COCKTAILS)],
             [KeyboardButton(BTN_CALC)],
             [KeyboardButton(BTN_REV)],
+            [KeyboardButton(BTN_NASTOYKI)],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -463,7 +465,7 @@ def rev_menu_kb():
 def rev_work_kb():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Итоги", callback_data="rev|show"),
-         InlineKeyboardButton("↩️ Отменить мою последнюю", callback_data="rev|undo")],
+         InlineKeyboardButton("↩️ Отменить последнюю позицию", callback_data="rev|undo")],
         [InlineKeyboardButton("🏁 Завершить ревизию", callback_data="rev|done")],
     ])
 
@@ -499,7 +501,7 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def rev_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("mode", None)
-    await update.message.reply_text("Ревизия склада. Выберите действие:",
+    await update.message.reply_text("Ревизия бара. Выбери действие:",
                                     reply_markup=rev_menu_kb())
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -514,7 +516,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d.startswith("list|"):
         mode = d.split("|", 1)[1]
         ctx.user_data.pop("mode", None)
-        title = "Коктейли:" if mode == "card" else "Выберите коктейль для расчёта:"
+        title = "Коктейли:" if mode == "card" else "Выбери коктейль для расчёта:"
         await q.edit_message_text(title, reply_markup=list_kb(mode))
 
     elif d.startswith("card|"):
@@ -535,14 +537,14 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["mode"] = "calc"
         ctx.user_data["pending"] = name
         await q.edit_message_text(
-            f"Введите объём премикса для «{name}».\nНапример: 0.5 или 500",
+            f"Введи нужный объём премикса для «{name}».\nНапример: 0.5 или 500",
             reply_markup=back_kb("calc"))
 
     # ---------- ревизия ----------
 
     elif d == "rev|menu":
         ctx.user_data.pop("mode", None)
-        await q.edit_message_text("Ревизия склада. Выберите действие:",
+        await q.edit_message_text("Ревизия бара. Выберите действие:",
                                   reply_markup=rev_menu_kb())
 
     elif d == "rev|start":
@@ -575,9 +577,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "Например: лаб 50 11,3\n\n"
             "Последнее число — всегда литры, всё перед ним — название позиции. "
             "Можно писать «мл»: вермут 500 мл.\n"
-            "Повторный ввод той же позиции суммируется.\n\n"
-            "Можно вводить сразу списком — каждая позиция с новой строки:\n"
-            "лаб40 0,5\nджин малина 4,3")
+            "Повторный одной и  той же позиции суммируется.\n\n"
+            "Можно вводить сразу списком - каждая позиция с новой строки:\n"
+            "лаб40 14,88\nджин малина 2,28")
 
     elif d == "rev|list":
         data = load_revisions()
@@ -779,6 +781,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text("Ревизия склада. Выберите действие:",
                                                reply_markup=rev_menu_kb())
+    if text == BTN_NASTOYKI:
+            ctx.user_data.pop("mode", None)
+            return await update.message.reply_text("тест тест тест тест",
+                                                   reply_markup=rev_menu_kb())
 
     mode = ctx.user_data.get("mode")
 

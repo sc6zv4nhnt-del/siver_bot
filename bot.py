@@ -487,7 +487,9 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if err:
         await update.message.reply_text(
             f"Ошибка в cocktails.json:\n{err}\n\nИспользую прошлую версию рецептов.")
-    await update.message.reply_text
+    await update.message.reply_text(
+        f"Коктейлей в базе: {len(COCKTAILS)} 👇",
+        reply_markup=main_reply_kb())
     await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
 
 async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

@@ -783,8 +783,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                                reply_markup=rev_menu_kb())
     if text == BTN_NASTOYKI:
             ctx.user_data.pop("mode", None)
-            return await update.message.reply_text("тест тест тест тест",
-                                                   reply_markup=rev_menu_kb())
+            return await update.message.reply_text("тест тест тест тест",)
 
     mode = ctx.user_data.get("mode")
 

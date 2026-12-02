@@ -1,4 +1,4 @@
-import difflib, json, os, re
+import csv, difflib, io, json, os, re
 from telegram.ext import ApplicationHandlerStop, TypeHandler
 from datetime import datetime
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -69,6 +69,8 @@ def parse_volume(text: str):
         return v * 1000
     return v * 1000 if v < 20 else v
 
+BIG_VOLUME_L = 100   # без единиц измерения число >= 100 читаем как мл
+
 ITEM_RE = re.compile(r"^(.*?)\s*(\d+(?:[.,]\d+)?)\s*(мл|ml|л|l|литр\w*)?$", re.IGNORECASE)
 
 def parse_item(text: str):
@@ -83,11 +85,16 @@ def parse_item(text: str):
     except ValueError:
         return None
     unit = (m.group(3) or "").lower()
+    assumed_ml = False
     if unit in ("мл", "ml"):
         vol = vol / 1000
-    if not name:
+    elif not unit and vol >= BIG_VOLUME_L:
+        # «водка лаб 400» — почти наверняка миллилитры, а не 400 литров
+        vol = vol / 1000
+        assumed_ml = True
+    if not name or not re.search(r"[^\W\d_]", name):
         return None
-    return name, vol
+    return name, vol, assumed_ml
 
 # ---------- склейка похожих названий ----------
 
@@ -104,11 +111,35 @@ HOMOGLYPHS = str.maketrans({
     "c": "с", "t": "т", "x": "х", "y": "у", "b": "в", "h": "н",
 })
 
+# слово целиком латиницей читаем по звучанию: «lab» -> «лаб», «martini» -> «мартини»
+LAT2CYR = str.maketrans({
+    "a": "а", "b": "б", "c": "к", "d": "д", "e": "е", "f": "ф", "g": "г",
+    "h": "х", "i": "и", "j": "й", "k": "к", "l": "л", "m": "м", "n": "н",
+    "o": "о", "p": "п", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
+    "v": "в", "w": "в", "x": "кс", "y": "й", "z": "з",
+})
+
+# ручные синонимы: как люди пишут -> как считаем (уже в «каноничном» виде).
+# Сюда можно дописывать свои сокращения.
+SYNONYMS = {
+    "лав": "лаб",    # «лаb» с латинской b
+}
+
+def _norm_token(t: str) -> str:
+    if re.fullmatch(r"[0-9a-z]+", t) and re.search(r"[a-z]", t):
+        t = t.translate(LAT2CYR)
+    else:
+        t = t.translate(HOMOGLYPHS)
+    letters = re.sub(r"\d+", "", t)
+    if letters in SYNONYMS:
+        t = t.replace(letters, SYNONYMS[letters])
+    return t
+
 def canon(name: str):
     """Название -> (цифры, буквы, слова). 'Лаб-40' и 'водка лаб40' дают одно и то же."""
-    s = name.lower().replace("ё", "е").translate(HOMOGLYPHS)
+    s = name.lower().replace("ё", "е")
     s = re.sub(r"[^0-9a-zа-я]+", " ", s)
-    tokens = s.split()
+    tokens = [_norm_token(t) for t in s.split()]
     weight = [t for t in tokens if t not in NOISE_WORDS]
     if weight:
         tokens = weight
@@ -233,6 +264,41 @@ def session_text(sess, title: str) -> str:
     lines += ["", f"Всего: {ru(session_total(sess))} л · позиций: {len(items)}"]
     return "\n".join(lines)
 
+def _csv_file(rows, name):
+    buf = io.StringIO()
+    csv.writer(buf, delimiter=";").writerows(rows)
+    bio = io.BytesIO(buf.getvalue().encode("utf-8-sig"))   # BOM — чтобы Excel понял кириллицу
+    bio.name = name
+    return bio
+
+async def send_report(ctx, sess, sid: str):
+    """После закрытия ревизии шлёт админам сводку и CSV."""
+    if not ADMIN_IDS:
+        return
+    items = session_items(sess)
+    summary = [["Позиция", "Литры", "Вводов", "Кто вводил", "Варианты написания"]]
+    for i in items:
+        summary.append([i["name"], ru(i["volume_l"]), i.get("entries", 1),
+                        ", ".join(dict.fromkeys(i.get("by", []))),
+                        ", ".join(i.get("aliases", []))])
+    summary.append(["ИТОГО", ru(session_total(sess)), "", "", ""])
+    raw = [["Время", "Кто", "Как ввёл", "Литры"]]
+    raw += [[e["t"], e["who"], e["raw"], ru(e["vol"])] for e in sess.get("log", [])]
+
+    text = session_text(sess, "Ревизия завершена")
+    text += f"\nЗакрыта: {sess.get('closed_at', '—')} · {sess.get('closed_by', '—')}"
+    if len(text) > 3800:
+        text = text[:3800] + "\n…(полный список в файле)"
+    for admin in ADMIN_IDS:
+        try:
+            await ctx.bot.send_message(admin, text)
+            await ctx.bot.send_document(admin, _csv_file(summary, f"revision_{sid}.csv"))
+            if len(raw) > 1:
+                await ctx.bot.send_document(admin, _csv_file(raw, f"revision_{sid}_log.csv"),
+                                            caption="Сырые вводы: кто и что написал")
+        except Exception as e:
+            print(f"[ревизия] не удалось отправить отчёт админу {admin}: {e}")
+
 # ---------- клавиатуры ----------
 
 BTN_COCKTAILS = "🍹 Коктейли"
@@ -277,7 +343,8 @@ def rev_menu_kb():
 
 def rev_work_kb():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 Итоги", callback_data="rev|show")],
+        [InlineKeyboardButton("📊 Итоги", callback_data="rev|show"),
+         InlineKeyboardButton("↩️ Отменить мою последнюю", callback_data="rev|undo")],
         [InlineKeyboardButton("🏁 Завершить ревизию", callback_data="rev|done")],
     ])
 
@@ -447,6 +514,29 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             session_text(data["sessions"][sid], "Текущая ревизия"),
             reply_markup=rev_work_kb())
 
+    elif d == "rev|undo":
+        data = load_revisions()
+        sid = data.get("active")
+        sess = data["sessions"].get(sid) if sid else None
+        if not sess:
+            return await q.message.reply_text("Активной ревизии нет.")
+        log = sess.get("log", [])
+        idx = next((i for i in range(len(log) - 1, -1, -1)
+                    if log[i].get("uid") == q.from_user.id), None)
+        if idx is None:
+            return await q.message.reply_text("У вас нет записей для отмены.")
+        e = log.pop(idx)
+        it = sess["items"].get(e["key"])
+        if it:
+            it["volume_l"] = round(it["volume_l"] - e["vol"], 6)
+            it["entries"] = it.get("entries", 1) - 1
+            if e["who"] in it.get("by", []):
+                it["by"].remove(e["who"])
+            if it["entries"] <= 0 or it["volume_l"] <= 1e-9:
+                del sess["items"][e["key"]]
+        save_revisions(data)
+        await q.message.reply_text(f"↩️ Отменено: «{e['raw']}»", reply_markup=rev_work_kb())
+
     elif d == "rev|done":
         data = load_revisions()
         sid = data.get("active")
@@ -463,6 +553,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("mode", None)
         await q.edit_message_text(
             session_text(sess, "Ревизия завершена"), reply_markup=None)
+        await send_report(ctx, sess, sid)
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_cocktails()
@@ -498,7 +589,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text(
                 "Не понял позицию.\nФормат: название и объём в литрах.\n"
                 "Например: лаб 50 11,3")
-        name, vol = parsed
+        name, vol, assumed_ml = parsed
         if vol <= 0:
             return await update.message.reply_text("Объём должен быть больше нуля.")
         sess = data["sessions"][sid]
@@ -521,9 +612,18 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             items[key] = it
             added = f"✅ {name}: {ru(vol)} л"
         it.setdefault("by", [])
+        who = update.effective_user.first_name or "—"
         if len(it["by"]) < 20:
-            it["by"].append(update.effective_user.first_name or "—")
+            it["by"].append(who)
+        sess.setdefault("log", []).append({
+            "t": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+            "uid": update.effective_user.id, "who": who, "raw": text,
+            "key": key, "vol": vol,
+        })
         save_revisions(data)
+        if assumed_ml:
+            added += ("\n⚠️ Число без единиц и ≥ 100 — принял как мл. "
+                      "Если это были литры, нажмите «Отменить» и напишите «… 400 л».")
         tail = f"Итого по позиции: {ru(it['volume_l'])} л"
         if it.get("entries", 1) > 1:
             tail += f" ({it['entries']} ввода)"

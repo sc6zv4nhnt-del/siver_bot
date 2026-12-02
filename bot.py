@@ -1,4 +1,5 @@
 import difflib, json, os, re
+from telegram.ext import ApplicationHandlerStop, TypeHandler
 from datetime import datetime
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                       ReplyKeyboardMarkup, KeyboardButton)
@@ -548,8 +549,119 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return await update.message.reply_text(
         "Выберите кнопку внизу 👇", reply_markup=main_reply_kb())
 
+# ---------- доступ только для одобренных ----------
+
+def _parse_ids(raw: str) -> set:
+    return {int(x) for x in raw.replace(" ", "").split(",") if x.strip().lstrip("-").isdigit()}
+
+ADMIN_IDS = _parse_ids(os.environ.get("ADMIN_IDS", ""))       # администраторы (всегда допущены)
+STATIC_ALLOWED = _parse_ids(os.environ.get("ALLOWED_IDS", ""))  # постоянный список из переменных
+ACCESS_FILE = "access.json"                                    # одобренные через кнопку
+
+def load_allowed() -> set:
+    try:
+        with open(ACCESS_FILE, encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+def save_allowed(ids: set):
+    tmp = ACCESS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(ids), f)
+    os.replace(tmp, ACCESS_FILE)
+
+def is_allowed(uid: int) -> bool:
+    return uid in ADMIN_IDS or uid in STATIC_ALLOWED or uid in load_allowed()
+
+async def gatekeeper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Пропускает только одобренных. Остальным отвечает и останавливает обработку."""
+    user = update.effective_user
+    if user is None:
+        raise ApplicationHandlerStop
+    if is_allowed(user.id):
+        return
+    if update.callback_query:
+        await update.callback_query.answer("Нет доступа", show_alert=True)
+    elif update.message:
+        await update.message.reply_text(
+            "⛔ Бот только для сотрудников.\n"
+            f"Ваш ID: {user.id}\n"
+            "Запрос на доступ отправлен администратору.")
+        requested = ctx.bot_data.setdefault("requested", set())
+        if user.id not in requested:
+            requested.add(user.id)
+            uname = f"@{user.username}" if user.username else "без username"
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Одобрить", callback_data=f"acc|ok|{user.id}"),
+                InlineKeyboardButton("❌ Отклонить", callback_data=f"acc|no|{user.id}"),
+            ]])
+            for admin in ADMIN_IDS:
+                try:
+                    await ctx.bot.send_message(
+                        admin,
+                        f"🔔 Запрос доступа\n{user.full_name} ({uname})\nID: {user.id}",
+                        reply_markup=kb)
+                except Exception as e:
+                    print(f"[доступ] не удалось написать админу {admin}: {e}")
+    raise ApplicationHandlerStop
+
+async def on_access(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id not in ADMIN_IDS:
+        return await q.answer("Только для администратора", show_alert=True)
+    await q.answer()
+    try:
+        _, action, uid = q.data.split("|")
+        uid = int(uid)
+    except ValueError:
+        return
+    if action == "ok":
+        ids = load_allowed()
+        ids.add(uid)
+        save_allowed(ids)
+        await q.edit_message_text(f"✅ Доступ одобрен: {uid}")
+        try:
+            await ctx.bot.send_message(uid, "✅ Доступ открыт. Нажмите /start")
+        except Exception:
+            pass
+    else:
+        await q.edit_message_text(f"❌ Отклонено: {uid}")
+
+async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    ids = sorted(load_allowed() | STATIC_ALLOWED)
+    body = "\n".join(f"• {i}" for i in ids) or "— пока никого"
+    await update.message.reply_text(
+        f"Одобренные пользователи:\n{body}\n\nУбрать доступ: /remove ID")
+
+async def remove_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not ctx.args or not ctx.args[0].lstrip("-").isdigit():
+        return await update.message.reply_text("Формат: /remove 123456789")
+    uid = int(ctx.args[0])
+    if uid in ADMIN_IDS or uid in STATIC_ALLOWED:
+        return await update.message.reply_text(
+            "Этот пользователь задан в переменных окружения (ADMIN_IDS / ALLOWED_IDS), "
+            "убрать его можно только там.")
+    ids = load_allowed()
+    if uid not in ids:
+        return await update.message.reply_text("Такого ID нет в списке.")
+    ids.discard(uid)
+    save_allowed(ids)
+    ctx.bot_data.get("requested", set()).discard(uid)
+    await update.message.reply_text(f"Доступ убран: {uid}")
+
 def main():
     app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
+    if not ADMIN_IDS:
+        print("[доступ] ВНИМАНИЕ: ADMIN_IDS не задан, бот закрыт для всех")
+    app.add_handler(TypeHandler(Update, gatekeeper), group=-1)
+    app.add_handler(CallbackQueryHandler(on_access, pattern=r"^acc\|"))
+    app.add_handler(CommandHandler("users", users_cmd))
+    app.add_handler(CommandHandler("remove", remove_cmd))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", menu))
     app.add_handler(CommandHandler("rev", rev_cmd))

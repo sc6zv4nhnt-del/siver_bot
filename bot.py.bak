@@ -1,0 +1,1028 @@
+import csv, difflib, io, json, os, re, uuid
+from telegram.ext import ApplicationHandlerStop, TypeHandler
+from datetime import datetime
+from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
+                      ReplyKeyboardMarkup, KeyboardButton)
+from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
+                          MessageHandler, filters, ContextTypes)
+
+COCKTAILS_FILE = "cocktails.json"
+COCKTAILS = {}
+_cocktails_mtime = 0.0
+_cocktails_error = None
+
+def refresh_cocktails():
+    """Перечитывает cocktails.json, если файл изменился.
+    Возвращает текст ошибки (или None). При ошибке остаётся прошлая версия."""
+    global COCKTAILS, _cocktails_mtime, _cocktails_error
+    try:
+        mtime = os.path.getmtime(COCKTAILS_FILE)
+    except OSError as e:
+        return str(e)
+    if mtime == _cocktails_mtime:
+        return _cocktails_error
+    _cocktails_mtime = mtime
+    try:
+        with open(COCKTAILS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("в корне файла должен быть объект { ... }")
+        COCKTAILS = data
+        _cocktails_error = None
+    except Exception as e:
+        _cocktails_error = str(e)
+        print(f"[коктейли] ошибка в {COCKTAILS_FILE}: {e}")
+    return _cocktails_error
+
+refresh_cocktails()
+
+REV_FILE = "revisions.json"
+SIMILARITY = 0.8       # порог схожести названий для склейки опечаток
+
+EMPTY_CARD = "Состав на порцию пока не заполнен."
+EMPTY_PREMIX = "Состав премикса пока не заполнен."
+
+def fmt(x: float) -> str:
+    return f"{x:.2f}".rstrip("0").rstrip(".")
+
+def ru(x: float) -> str:
+    """Число с запятой вместо точки — как принято в русском."""
+    return f"{x:.3f}".rstrip("0").rstrip(".").replace(".", ",")
+
+def fmt_amount(amount: float, unit: str) -> str:
+    u = unit.strip().lower()
+    if u.startswith("г") and abs(amount) >= 1000:
+        return f"{fmt(amount / 1000)} кг"
+    if u in ("мл", "ml") and abs(amount) >= 1000:
+        return f"{fmt(amount / 1000)} л"
+    return f"{fmt(amount)} {unit}"
+
+def parse_volume(text: str):
+    t = text.lower().replace(",", ".").strip()
+    m = re.search(r"\d+(?:\.\d+)?", t)
+    if not m:
+        return None
+    v = float(m.group())
+    if "мл" in t:
+        return v
+    if "л" in t:
+        return v * 1000
+    return v * 1000 if v < 20 else v
+
+BIG_VOLUME_L = 100   # без единиц измерения число >= 100 читаем как мл
+
+ITEM_RE = re.compile(r"^(.*?)\s*(\d*\.\d+|\d+)\s*(мл|ml|л|l|литр\w*)?$", re.IGNORECASE)
+
+def parse_item(text: str):
+    """'лаб 50 11,3' -> ('лаб 50', 11.3). Объём в литрах, последнее число."""
+    t = re.sub(r"(?<=\d);(?=\d)", ".", text)      # «0;4» -> «0.4»
+    t = t.replace(",", ".").strip()
+    m = ITEM_RE.match(t)
+    if not m:
+        return None
+    name = m.group(1).strip(" -–—\t.")
+    try:
+        vol = float(m.group(2))
+    except ValueError:
+        return None
+    unit = (m.group(3) or "").lower()
+    assumed_ml = False
+    if unit in ("мл", "ml"):
+        vol = vol / 1000
+    elif not unit and vol >= BIG_VOLUME_L:
+        # «водка лаб 400» — почти наверняка миллилитры, а не 400 литров
+        vol = vol / 1000
+        assumed_ml = True
+    if not name or not re.search(r"[^\W\d_]", name):
+        return None
+    return name, vol, assumed_ml
+
+# ---------- склейка похожих названий ----------
+
+# слова, которые не меняют суть позиции — пишут кто как
+NOISE_WORDS = {
+    "водка", "водки", "водку", "настойка", "настойки", "настойку",
+    "ликер", "ликера", "спирт", "спирта", "сортировка", "сортировки",
+}
+PREPOSITIONS = {"на", "в", "из", "с", "со", "для", "по", "и"}
+
+# латиница, визуально совпадающая с кириллицей: «cарти», «лаb»
+HOMOGLYPHS = str.maketrans({
+    "a": "а", "e": "е", "k": "к", "m": "м", "o": "о", "p": "р",
+    "c": "с", "t": "т", "x": "х", "y": "у", "b": "в", "h": "н",
+})
+
+# слово целиком латиницей читаем по звучанию: «lab» -> «лаб», «martini» -> «мартини»
+LAT2CYR = str.maketrans({
+    "a": "а", "b": "б", "c": "к", "d": "д", "e": "е", "f": "ф", "g": "г",
+    "h": "х", "i": "и", "j": "й", "k": "к", "l": "л", "m": "м", "n": "н",
+    "o": "о", "p": "п", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
+    "v": "в", "w": "в", "x": "кс", "y": "й", "z": "з",
+})
+
+# ручные синонимы: как люди пишут -> как считаем (уже в «каноничном» виде).
+# Сюда можно дописывать свои сокращения.
+SYNONYMS = {
+    "лав": "лаб",    # «лаb» с латинской b
+}
+
+def _norm_token(t: str) -> str:
+    if re.fullmatch(r"[0-9a-z]+", t) and re.search(r"[a-z]", t):
+        t = t.translate(LAT2CYR)
+    else:
+        t = t.translate(HOMOGLYPHS)
+    letters = re.sub(r"\d+", "", t)
+    if letters in SYNONYMS:
+        t = t.replace(letters, SYNONYMS[letters])
+    return t
+
+_ENDINGS = re.compile(r"(ами|ях|ов|ей|ой|ий|ый|ая|яя|ое|ее|ые|ие|ом|ем|ам|ям|ую|юю|[аяыиеуюоьй])$")
+
+def _stem(w: str) -> str:
+    return _ENDINGS.sub("", w) if len(w) > 3 else w
+
+def canon(name: str):
+    """Название -> (цифры, буквы, слова). Порядок слов и окончания не важны:
+    'малина джин' = 'джин малина' = 'Джин на малине'; 'Лаб-40' = 'водка лаб40'."""
+    s = name.lower().replace("ё", "е")
+    s = re.sub(r"[^0-9a-zа-я]+", " ", s)
+    tokens = [_norm_token(t) for t in s.split()]
+    weight = [t for t in tokens if t not in NOISE_WORDS]
+    if weight:
+        tokens = weight
+    core = [t for t in tokens if t not in PREPOSITIONS]
+    if core:
+        tokens = core
+    digits = tuple(sorted(re.findall(r"\d+", "".join(tokens))))
+    words = sorted(_stem(w) for w in (re.sub(r"\d+", "", t) for t in tokens) if w)
+    return digits, "".join(words), words
+
+def match_score(c1, c2):
+    """None — разные позиции; иначе число 0..1 — насколько уверенно одна и та же."""
+    if c1 == c2:
+        return 1.0
+    d, l, w = c1
+    d2, l2, w2 = c2
+    if d != d2:                      # лаб 40 ≠ лаб 50
+        return None
+    a, b = (w, w2) if len(w) <= len(w2) else (w2, w)
+    if len(a) >= 2 and set(a) <= set(b):     # «малина джин» ⊂ «малина джин лайм»
+        return 0.99
+    # опечатки: слов столько же, и каждое слово совпало или почти совпало
+    if w and len(w) == len(w2):
+        worst = 1.0
+        for x, y in zip(w, w2):
+            if x == y:
+                continue
+            if len(x) < 4 or len(y) < 4:
+                return None
+            worst = min(worst, difflib.SequenceMatcher(None, x, y).ratio())
+        if worst >= SIMILARITY:
+            return worst
+    return None
+
+def find_existing(items, name: str):
+    """Ключ уже записанной позиции, если новая запись значит то же самое."""
+    c = canon(name)
+    best = None
+    for key, it in items.items():
+        sc = match_score(c, canon(it["name"]))
+        if sc is not None and (best is None or sc > best[1]):
+            best = (key, sc)
+    return best[0] if best else None
+
+# ---------- словарь позиций (products.json) ----------
+# { "Джин на малине": ["дм", "малина джин", "малина лайм"], ... }
+
+PRODUCTS_FILE = "products.json"
+PRODUCTS = {}
+_products_mtime = 0.0
+
+def refresh_products():
+    global PRODUCTS, _products_mtime
+    try:
+        mtime = os.path.getmtime(PRODUCTS_FILE)
+    except OSError:
+        PRODUCTS = {}
+        return
+    if mtime == _products_mtime:
+        return
+    _products_mtime = mtime
+    try:
+        with open(PRODUCTS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            PRODUCTS = {k: [str(a) for a in (v or [])] for k, v in data.items()}
+    except Exception as e:
+        print(f"[словарь] ошибка в {PRODUCTS_FILE}: {e}")
+
+def save_products():
+    global _products_mtime
+    tmp = PRODUCTS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(PRODUCTS, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PRODUCTS_FILE)
+    _products_mtime = os.path.getmtime(PRODUCTS_FILE)
+
+def resolve(name: str):
+    """Каноническое название из словаря или None. Сначала точное совпадение, потом похожее."""
+    refresh_products()
+    c = canon(name)
+    best = None
+    for canonical, aliases in PRODUCTS.items():
+        for variant in [canonical] + aliases:
+            sc = match_score(c, canon(variant))
+            if sc is not None and (best is None or sc > best[1]):
+                best = (canonical, sc)
+    return best[0] if best else None
+
+def new_key(name: str) -> str:
+    d, l, _ = canon(name)
+    return f"{'-'.join(d)}|{l}"
+
+def merge_session(sess) -> int:
+    """Пересобирает позиции сессии по словарю и склеивает дубли. Возвращает, сколько строк склеено."""
+    old = sess.get("items", {})
+    merged, remap = {}, {}
+    for okey, it in old.items():
+        canonical = resolve(it["name"])
+        if canonical:
+            if canonical != it["name"]:
+                it.setdefault("aliases", [])
+                if it["name"] not in it["aliases"]:
+                    it["aliases"].append(it["name"])
+            it["name"] = canonical
+        key = find_existing(merged, it["name"])
+        if key is None:
+            key = new_key(it["name"])
+            if key in merged:
+                key += "~"
+            merged[key] = it
+        else:
+            t = merged[key]
+            t["volume_l"] += it["volume_l"]
+            t["entries"] = t.get("entries", 1) + it.get("entries", 1)
+            t["by"] = (t.get("by", []) + it.get("by", []))[:20]
+            for a in it.get("aliases", []) + ([it["name"]] if it["name"] != t["name"] else []):
+                if a != t["name"] and a not in t.setdefault("aliases", []):
+                    t["aliases"].append(a)
+        remap[okey] = key
+    for e in sess.get("log", []):
+        e["key"] = remap.get(e["key"], e["key"])
+    sess["items"] = merged
+    return len(old) - len(merged)
+
+def suspicious(sess):
+    """Позиции с короткими названиями вне словаря — вероятно аббревиатуры."""
+    out = []
+    for it in sess.get("items", {}).values():
+        letters = re.sub(r"[^a-zа-яё]", "", it["name"].lower())
+        if len(letters) <= 3 and resolve(it["name"]) is None:
+            out.append(it["name"])
+    return out
+
+# ---------- составы ----------
+
+def serving_text(name: str) -> str:
+    c = COCKTAILS[name]
+    lines = [f"{c.get('emoji', '🍸')} {name} — на порцию", ""]
+    serving = c.get("serving")
+    if not serving:
+        lines.append(EMPTY_CARD)
+        return "\n".join(lines)
+    for i in serving:
+        lines.append(f"• {i['name']}: {i['amount']}")
+    if c.get("method"):
+        lines += ["", c["method"]]
+    return "\n".join(lines)
+
+def recipe_text(name: str, ml: float) -> str:
+    c = COCKTAILS[name]
+    lines = [f"{c.get('emoji', '🍸')} {name} — {fmt_amount(ml, 'мл')} премикса", ""]
+    ingredients = c.get("ingredients") or []
+    if not ingredients:
+        lines.append(EMPTY_PREMIX)
+        return "\n".join(lines)
+    base = c.get("base_ml") or sum(i["amount"] for i in ingredients)
+    k = ml / base if base else 0
+    total = 0.0
+    for i in ingredients:
+        amt = i["amount"] * k
+        total += amt
+        lines.append(f"• {i['name']}: {fmt_amount(amt, i['unit'])}")
+    if base and abs(total - ml) > ml * 0.005:
+        lines += ["", f"⚠️ Сумма ингредиентов {fmt_amount(total, 'мл')} "
+                      f"не равна объёму {fmt_amount(ml, 'мл')} — проверьте рецепт"]
+    if c.get("note"):
+        lines += ["", c["note"]]
+    return "\n".join(lines)
+
+# ---------- хранилище ревизий ----------
+
+def load_revisions():
+    if not os.path.exists(REV_FILE):
+        return {"active": None, "sessions": {}}
+    try:
+        with open(REV_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception as e:
+        broken = REV_FILE + ".broken"
+        try:
+            os.replace(REV_FILE, broken)
+        except OSError:
+            pass
+        print(f"[ревизия] {REV_FILE} повреждён ({e}), отложен в {broken}")
+        return {"active": None, "sessions": {}}
+    if not isinstance(d, dict):
+        return {"active": None, "sessions": {}}
+    d.setdefault("active", None)
+    d.setdefault("sessions", {})
+    return d
+
+def save_revisions(d):
+    tmp = REV_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, REV_FILE)
+
+def session_items(sess):
+    return sorted(sess.get("items", {}).values(), key=lambda i: i["name"].lower())
+
+def session_total(sess):
+    return sum(i["volume_l"] for i in sess.get("items", {}).values())
+
+def session_text(sess, title: str) -> str:
+    items = session_items(sess)
+    lines = [f"📋 {title}", f"Начата: {sess.get('started_at', '—')} · {sess.get('started_by', '—')}"]
+    if not items:
+        lines += ["", "Пока ни одной позиции."]
+        return "\n".join(lines)
+    lines.append("")
+    for i in items:
+        mark = f" ({i['entries']}×)" if i.get("entries", 1) > 1 else ""
+        lines.append(f"• {i['name']}: {ru(i['volume_l'])} л{mark}")
+    lines += ["", f"Всего: {ru(session_total(sess))} л · позиций: {len(items)}"]
+    return "\n".join(lines)
+
+def _csv_file(rows, name):
+    buf = io.StringIO()
+    csv.writer(buf, delimiter=";").writerows(rows)
+    bio = io.BytesIO(buf.getvalue().encode("utf-8-sig"))   # BOM — чтобы Excel понял кириллицу
+    bio.name = name
+    return bio
+
+async def send_report(ctx, sess, sid: str):
+    """После закрытия ревизии шлёт админам сводку и CSV."""
+    if not ADMIN_IDS:
+        return
+    items = session_items(sess)
+    summary = [["Позиция", "Литры", "Вводов", "Кто вводил", "Варианты написания"]]
+    for i in items:
+        summary.append([i["name"], ru(i["volume_l"]), i.get("entries", 1),
+                        ", ".join(dict.fromkeys(i.get("by", []))),
+                        ", ".join(i.get("aliases", []))])
+    summary.append(["ИТОГО", ru(session_total(sess)), "", "", ""])
+    raw = [["Время", "Кто", "Как ввёл", "Литры"]]
+    raw += [[e["t"], e["who"], e["raw"], ru(e["vol"])] for e in sess.get("log", [])]
+
+    text = session_text(sess, "Ревизия завершена")
+    sus = suspicious(sess)
+    if sus:
+        text += ("\n\n❓ Похоже на аббревиатуры, их нет в словаре: " + ", ".join(sus) +
+                 "\nСклеить: /alias ДМ = Джин на малине")
+    text += f"\nЗакрыта: {sess.get('closed_at', '—')} · {sess.get('closed_by', '—')}"
+    if len(text) > 3800:
+        text = text[:3800] + "\n…(полный список в файле)"
+    for admin in ADMIN_IDS:
+        try:
+            await ctx.bot.send_message(admin, text)
+            await ctx.bot.send_document(admin, _csv_file(summary, f"revision_{sid}.csv"))
+            if len(raw) > 1:
+                await ctx.bot.send_document(admin, _csv_file(raw, f"revision_{sid}_log.csv"),
+                                            caption="Сырые вводы: кто и что написал")
+        except Exception as e:
+            print(f"[ревизия] не удалось отправить отчёт админу {admin}: {e}")
+
+# ---------- клавиатуры ----------
+
+BTN_COCKTAILS = "🍹 Коктейли"
+BTN_CALC = "🧮 Калькулятор премиксов"
+BTN_REV = "📋 Ревизия"
+
+def main_reply_kb():
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(BTN_COCKTAILS)],
+            [KeyboardButton(BTN_CALC)],
+            [KeyboardButton(BTN_REV)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+def list_kb(mode: str):
+    prefix = "card" if mode == "card" else "calc"
+    rows, row = [], []
+    for name, c in COCKTAILS.items():
+        row.append(InlineKeyboardButton(f"{c.get('emoji', '🍸')} {name}",
+                                        callback_data=f"{prefix}|{name}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    if not rows:
+        rows = [[InlineKeyboardButton("Список пуст", callback_data="noop")]]
+    return InlineKeyboardMarkup(rows)
+
+def back_kb(mode: str):
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("← К списку", callback_data=f"list|{mode}")]])
+
+def rev_menu_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶️ Начать ревизию", callback_data="rev|start")],
+        [InlineKeyboardButton("📚 Список ревизий", callback_data="rev|list")],
+    ])
+
+def rev_work_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Итоги", callback_data="rev|show"),
+         InlineKeyboardButton("↩️ Отменить мою последнюю", callback_data="rev|undo")],
+        [InlineKeyboardButton("🏁 Завершить ревизию", callback_data="rev|done")],
+    ])
+
+def rev_list_kb(data):
+    sessions = data.get("sessions", {})
+    rows = []
+    for sid in reversed(list(sessions.keys())):
+        s = sessions[sid]
+        n = len(s.get("items", {}))
+        mark = "🟢 " if sid == data.get("active") else ""
+        label = f"{mark}{s.get('started_at', sid)} · {n} поз. · {ru(session_total(s))} л"
+        rows.append([InlineKeyboardButton(label[:60], callback_data=f"rev|view|{sid}")])
+    rows.append([InlineKeyboardButton("← Назад", callback_data="rev|menu")])
+    return InlineKeyboardMarkup(rows)
+
+# ---------- обработчики ----------
+
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data.clear()
+    err = refresh_cocktails()
+    if err:
+        await update.message.reply_text(
+            f"Ошибка в cocktails.json:\n{err}\n\nИспользую прошлую версию рецептов.")
+    await update.message.reply_text(
+        f"Коктейлей в базе: {len(COCKTAILS)} 👇",
+        reply_markup=main_reply_kb())
+    await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
+
+async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    refresh_cocktails()
+    ctx.user_data.clear()
+    await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
+
+async def rev_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data.pop("mode", None)
+    await update.message.reply_text("Ревизия склада. Выберите действие:",
+                                    reply_markup=rev_menu_kb())
+
+async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    refresh_cocktails()
+    q = update.callback_query
+    await q.answer()
+    d = q.data
+
+    if d == "noop":
+        return
+
+    if d.startswith("list|"):
+        mode = d.split("|", 1)[1]
+        ctx.user_data.pop("mode", None)
+        title = "Коктейли:" if mode == "card" else "Выберите коктейль для расчёта:"
+        await q.edit_message_text(title, reply_markup=list_kb(mode))
+
+    elif d.startswith("card|"):
+        name = d.split("|", 1)[1]
+        ctx.user_data.pop("mode", None)
+        if name not in COCKTAILS:
+            await q.edit_message_text("Этого коктейля больше нет в списке.",
+                                      reply_markup=back_kb("card"))
+            return
+        await q.edit_message_text(serving_text(name), reply_markup=back_kb("card"))
+
+    elif d.startswith("calc|"):
+        name = d.split("|", 1)[1]
+        if name not in COCKTAILS:
+            await q.edit_message_text("Этого коктейля больше нет в списке.",
+                                      reply_markup=back_kb("calc"))
+            return
+        ctx.user_data["mode"] = "calc"
+        ctx.user_data["pending"] = name
+        await q.edit_message_text(
+            f"Введите объём премикса для «{name}».\nНапример: 0.5 или 500",
+            reply_markup=back_kb("calc"))
+
+    # ---------- ревизия ----------
+
+    elif d == "rev|menu":
+        ctx.user_data.pop("mode", None)
+        await q.edit_message_text("Ревизия склада. Выберите действие:",
+                                  reply_markup=rev_menu_kb())
+
+    elif d == "rev|start":
+        data = load_revisions()
+        sid = data.get("active")
+        if sid and sid in data["sessions"]:
+            sess = data["sessions"][sid]
+            ctx.user_data["mode"] = "rev"
+            await q.edit_message_text(
+                session_text(sess, "Ревизия уже идёт — продолжаем её"),
+                reply_markup=rev_work_kb())
+            await q.message.reply_text("Начинай вводить позиции.\nНапример: лаб 50 11,3")
+            return
+        sid = datetime.now().strftime("%Y%m%d-%H%M%S")
+        data["sessions"][sid] = {
+            "started_at": datetime.now().strftime("%d.%m.%Y %H:%M"),
+            "started_by": q.from_user.first_name or "—",
+            "status": "open",
+            "items": {},
+        }
+        data["active"] = sid
+        save_revisions(data)
+        ctx.user_data["mode"] = "rev"
+        await q.edit_message_text(
+            f"🟢 Ревизия начата: {data['sessions'][sid]['started_at']}",
+            reply_markup=rev_work_kb())
+        await q.message.reply_text(
+            "Начинай вводить позиции.\n\n"
+            "Формат: название и объём в литрах через пробел.\n"
+            "Например: лаб 50 11,3\n\n"
+            "Последнее число — всегда литры, всё перед ним — название позиции. "
+            "Можно писать «мл»: вермут 500 мл.\n"
+            "Повторный ввод той же позиции суммируется.\n\n"
+            "Можно вводить сразу списком — каждая позиция с новой строки:\n"
+            "лаб40 0,5\nджин малина 4,3")
+
+    elif d == "rev|list":
+        data = load_revisions()
+        if not data["sessions"]:
+            await q.edit_message_text(
+                "Сохранённых ревизий пока нет.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("← Назад", callback_data="rev|menu")]]))
+            return
+        await q.edit_message_text("Выберите ревизию:",
+                                  reply_markup=rev_list_kb(data))
+
+    elif d.startswith("rev|view|"):
+        sid = d.split("|", 2)[2]
+        data = load_revisions()
+        sess = data["sessions"].get(sid)
+        if not sess:
+            await q.edit_message_text("Ревизия не найдена.",
+                                      reply_markup=rev_menu_kb())
+            return
+
+        active = data.get("active")
+        if active and active != sid and active in data["sessions"]:
+            # уже идёт другая ревизия — не даём открыть вторую параллельно
+            other = data["sessions"][active]
+            await q.edit_message_text(
+                f"Сейчас идёт ревизия от {other.get('started_at', '—')}.\n"
+                "Сначала завершите её, потом откройте эту.",
+                reply_markup=rev_work_kb())
+            return
+
+        # открываем на дописывание: делаем активной и переключаем в режим ввода
+        if sess.get("status") != "open" or active != sid:
+            sess["status"] = "open"
+            sess.pop("closed_at", None)
+            sess.pop("closed_by", None)
+            data["active"] = sid
+            save_revisions(data)
+
+        ctx.user_data["mode"] = "rev"
+        await q.edit_message_text(
+            session_text(sess, "Ревизия открыта для дописывания"),
+            reply_markup=rev_work_kb())
+        await q.message.reply_text(
+            "Можно дописывать позиции.\nНапример: лаб 50 11,3")
+
+    elif d == "rev|show":
+        data = load_revisions()
+        sid = data.get("active")
+        if not sid or sid not in data["sessions"]:
+            await q.edit_message_text("Активной ревизии нет.",
+                                      reply_markup=rev_menu_kb())
+            return
+        await q.message.reply_text(
+            session_text(data["sessions"][sid], "Текущая ревизия"),
+            reply_markup=rev_work_kb())
+
+    elif d == "rev|undo":
+        data = load_revisions()
+        sid = data.get("active")
+        sess = data["sessions"].get(sid) if sid else None
+        if not sess:
+            return await q.message.reply_text("Активной ревизии нет.")
+        log = sess.get("log", [])
+        idx = next((i for i in range(len(log) - 1, -1, -1)
+                    if log[i].get("uid") == q.from_user.id), None)
+        if idx is None:
+            return await q.message.reply_text("У вас нет записей для отмены.")
+        e = log.pop(idx)
+        _revert_entry(sess, e)
+        save_revisions(data)
+        await q.message.reply_text(f"↩️ Отменено: «{e['raw']}»", reply_markup=rev_work_kb())
+
+    elif d.startswith("rev|undob|"):
+        batch = d.split("|", 2)[2]
+        data = load_revisions()
+        sid = data.get("active")
+        sess = data["sessions"].get(sid) if sid else None
+        if not sess:
+            return await q.message.reply_text("Активной ревизии нет.")
+        log = sess.get("log", [])
+        mine = [e for e in log if e.get("batch") == batch and e.get("uid") == q.from_user.id]
+        if not mine:
+            return await q.message.reply_text("Эта пачка уже отменена (или она не ваша).")
+        for e in reversed(mine):
+            _revert_entry(sess, e)
+        sess["log"] = [e for e in log if not any(e is m for m in mine)]
+        save_revisions(data)
+        await q.message.reply_text(f"↩️ Пачка отменена: {len(mine)} строк.",
+                                   reply_markup=rev_work_kb())
+
+    elif d == "rev|done":
+        data = load_revisions()
+        sid = data.get("active")
+        if not sid or sid not in data["sessions"]:
+            await q.edit_message_text("Активной ревизии нет.",
+                                      reply_markup=rev_menu_kb())
+            return
+        sess = data["sessions"][sid]
+        sess["status"] = "closed"
+        sess["closed_at"] = datetime.now().strftime("%d.%m.%Y %H:%M")
+        sess["closed_by"] = q.from_user.first_name or "—"
+        data["active"] = None
+        save_revisions(data)
+        ctx.user_data.pop("mode", None)
+        await q.edit_message_text(
+            session_text(sess, "Ревизия завершена"), reply_markup=None)
+        await send_report(ctx, sess, sid)
+
+# ---------- запись позиций ревизии (одиночная и пачкой) ----------
+
+LIST_MARK_RE = re.compile(r"^\s*(?:(?:[-•*–—▪●]+|\d{1,2}[.)])\s+)+")   # «- », «• », «1. », «2) »
+
+def apply_item(sess, line: str, uid: int, who: str, batch=None) -> dict:
+    """Записывает одну строку в ревизию (в памяти, без сохранения на диск)."""
+    raw = line
+    clean = LIST_MARK_RE.sub("", line).strip()
+    parsed = parse_item(clean)
+    if not parsed:
+        return {"ok": False, "err": "parse", "msg": f"❌ {raw} — не понял (нужны название и объём)"}
+    name, vol, assumed_ml = parsed
+    if vol <= 0:
+        return {"ok": False, "err": "zero", "msg": f"❌ {raw} — объём должен быть больше нуля"}
+    items = sess.setdefault("items", {})
+    typed = name
+    canonical = resolve(name)
+    if canonical:
+        name = canonical
+    key = find_existing(items, name)
+    if key is not None:
+        it = items[key]
+        it["volume_l"] = it["volume_l"] + vol
+        it["entries"] = it.get("entries", 1) + 1
+        it.setdefault("aliases", [])
+        if typed != it["name"] and typed not in it["aliases"]:
+            it["aliases"].append(typed)
+        msg = (f"➕ {it['name']}: +{ru(vol)} л" if typed == it["name"]
+               else f"➕ «{typed}» → записано в «{it['name']}»: +{ru(vol)} л")
+    else:
+        key = new_key(name)
+        if key in items:
+            key += "~"
+        it = {"name": name, "volume_l": vol, "entries": 1, "aliases": []}
+        if typed != name:
+            it["aliases"].append(typed)
+        items[key] = it
+        msg = (f"✅ {name}: {ru(vol)} л" if typed == name
+               else f"✅ «{typed}» → {name}: {ru(vol)} л")
+    it.setdefault("by", [])
+    if len(it["by"]) < 20:
+        it["by"].append(who)
+    entry = {
+        "t": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+        "uid": uid, "who": who, "raw": raw, "key": key, "vol": vol,
+    }
+    if batch:
+        entry["batch"] = batch
+    sess.setdefault("log", []).append(entry)
+    return {"ok": True, "msg": msg, "vol": vol, "it": it, "assumed_ml": assumed_ml}
+
+def _revert_entry(sess, e):
+    """Откатывает одну запись лога."""
+    it = sess.get("items", {}).get(e["key"])
+    if it:
+        it["volume_l"] = round(it["volume_l"] - e["vol"], 6)
+        it["entries"] = it.get("entries", 1) - 1
+        if e["who"] in it.get("by", []):
+            it["by"].remove(e["who"])
+        if it["entries"] <= 0 or it["volume_l"] <= 1e-9:
+            del sess["items"][e["key"]]
+
+def chunk_lines(lines, limit=3500):
+    """Режет длинный ответ на сообщения до лимита Telegram, не разрывая строки."""
+    chunks, cur, n = [], [], 0
+    for ln in lines:
+        if cur and n + len(ln) + 1 > limit:
+            chunks.append("\n".join(cur))
+            cur, n = [], 0
+        cur.append(ln)
+        n += len(ln) + 1
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks
+
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    refresh_cocktails()
+    text = (update.message.text or "").strip()
+
+    if text == BTN_COCKTAILS:
+        ctx.user_data.pop("mode", None)
+        return await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
+
+    if text == BTN_CALC:
+        ctx.user_data.pop("mode", None)
+        return await update.message.reply_text(
+            "Выберите коктейль для расчёта:", reply_markup=list_kb("calc"))
+
+    if text == BTN_REV:
+        ctx.user_data.pop("mode", None)
+        return await update.message.reply_text("Ревизия склада. Выберите действие:",
+                                               reply_markup=rev_menu_kb())
+
+    mode = ctx.user_data.get("mode")
+
+    # ---------- ввод позиции ревизии ----------
+    if mode == "rev":
+        data = load_revisions()
+        sid = data.get("active")
+        if not sid or sid not in data["sessions"]:
+            ctx.user_data.pop("mode", None)
+            return await update.message.reply_text(
+                "Ревизия не активна.\nНажмите «📋 Ревизия» → «Начать ревизию».",
+                reply_markup=rev_menu_kb())
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        sess = data["sessions"][sid]
+        who = update.effective_user.first_name or "—"
+        uid = update.effective_user.id
+
+        # --- одна позиция ---
+        if len(lines) <= 1:
+            r = apply_item(sess, text, uid, who)
+            if not r["ok"]:
+                if r["err"] == "zero":
+                    return await update.message.reply_text("Объём должен быть больше нуля.")
+                return await update.message.reply_text(
+                    "Не понял позицию.\nФормат: название и объём в литрах.\n"
+                    "Например: лаб 50 11,3\n"
+                    "Можно сразу списком: каждая позиция с новой строки.")
+            save_revisions(data)
+            added, it = r["msg"], r["it"]
+            if r["assumed_ml"]:
+                added += ("\n⚠️ Число без единиц и ≥ 100 — принял как мл. "
+                          "Если это были литры, нажмите «Отменить» и напишите «… 400 л».")
+            tail = f"Итого по позиции: {ru(it['volume_l'])} л"
+            if it.get("entries", 1) > 1:
+                tail += f" ({it['entries']} ввода)"
+            return await update.message.reply_text(
+                f"{added}\n{tail}", reply_markup=rev_work_kb())
+
+        # --- пачка: каждая строка — отдельная позиция ---
+        batch = uuid.uuid4().hex[:8]
+        out, ok_n, total = [], 0, 0.0
+        for line in lines:
+            r = apply_item(sess, line, uid, who, batch)
+            out.append(r["msg"] + (" ⚠️ принял как мл" if r.get("assumed_ml") else ""))
+            if r["ok"]:
+                ok_n += 1
+                total += r["vol"]
+        if ok_n:
+            save_revisions(data)
+        head = f"📥 Принято {ok_n} из {len(lines)} · +{ru(total)} л"
+        foot = f"Всего в ревизии: {ru(session_total(sess))} л"
+        if ok_n < len(lines):
+            foot += "\nПовторите только строки с ❌."
+        kb = rev_work_kb()
+        if ok_n:
+            kb = InlineKeyboardMarkup(
+                list(kb.inline_keyboard)
+                + [[InlineKeyboardButton("↩️ Отменить последнее добавленное сообщение",
+                                         callback_data=f"rev|undob|{batch}")]])
+        chunks = chunk_lines([head, ""] + out + ["", foot])
+        for i, c in enumerate(chunks):
+            await update.message.reply_text(c, reply_markup=kb if i == len(chunks) - 1 else None)
+        return
+
+    # ---------- расчёт премикса ----------
+    if mode == "calc":
+        name = ctx.user_data.get("pending")
+        if not name or name not in COCKTAILS:
+            ctx.user_data.pop("mode", None)
+            return await update.message.reply_text(
+                "Выберите коктейль кнопкой внизу 👇", reply_markup=main_reply_kb())
+        ml = parse_volume(text)
+        if not ml or ml <= 0:
+            return await update.message.reply_text("Не понял объём. Например: 0.5 или 500")
+        await update.message.reply_text(recipe_text(name, ml))
+        return await update.message.reply_text(
+            f"Можно ввести другой объём для «{name}» или выбрать другой коктейль.",
+            reply_markup=list_kb("calc"))
+
+    return await update.message.reply_text(
+        "Выберите кнопку внизу 👇", reply_markup=main_reply_kb())
+
+# ---------- доступ только для одобренных ----------
+
+def _parse_ids(raw: str) -> set:
+    return {int(x) for x in raw.replace(" ", "").split(",") if x.strip().lstrip("-").isdigit()}
+
+ADMIN_IDS = _parse_ids(os.environ.get("ADMIN_IDS", ""))       # администраторы (всегда допущены)
+STATIC_ALLOWED = _parse_ids(os.environ.get("ALLOWED_IDS", ""))  # постоянный список из переменных
+ACCESS_FILE = "access.json"                                    # одобренные через кнопку
+
+def load_allowed() -> set:
+    try:
+        with open(ACCESS_FILE, encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+def save_allowed(ids: set):
+    tmp = ACCESS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(ids), f)
+    os.replace(tmp, ACCESS_FILE)
+
+def is_allowed(uid: int) -> bool:
+    return uid in ADMIN_IDS or uid in STATIC_ALLOWED or uid in load_allowed()
+
+async def gatekeeper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Пропускает только одобренных. Остальным отвечает и останавливает обработку."""
+    user = update.effective_user
+    if user is None:
+        raise ApplicationHandlerStop
+    if is_allowed(user.id):
+        return
+    if update.callback_query:
+        await update.callback_query.answer("Нет доступа", show_alert=True)
+    elif update.message:
+        await update.message.reply_text(
+            "⛔ Бот только для сотрудников.\n"
+            f"Ваш ID: {user.id}\n"
+            "Запрос на доступ отправлен администратору.")
+        requested = ctx.bot_data.setdefault("requested", set())
+        if user.id not in requested:
+            requested.add(user.id)
+            uname = f"@{user.username}" if user.username else "без username"
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Одобрить", callback_data=f"acc|ok|{user.id}"),
+                InlineKeyboardButton("❌ Отклонить", callback_data=f"acc|no|{user.id}"),
+            ]])
+            for admin in ADMIN_IDS:
+                try:
+                    await ctx.bot.send_message(
+                        admin,
+                        f"🔔 Запрос доступа\n{user.full_name} ({uname})\nID: {user.id}",
+                        reply_markup=kb)
+                except Exception as e:
+                    print(f"[доступ] не удалось написать админу {admin}: {e}")
+    raise ApplicationHandlerStop
+
+async def on_access(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id not in ADMIN_IDS:
+        return await q.answer("Только для администратора", show_alert=True)
+    await q.answer()
+    try:
+        _, action, uid = q.data.split("|")
+        uid = int(uid)
+    except ValueError:
+        return
+    if action == "ok":
+        ids = load_allowed()
+        ids.add(uid)
+        save_allowed(ids)
+        await q.edit_message_text(f"✅ Доступ одобрен: {uid}")
+        try:
+            await ctx.bot.send_message(uid, "✅ Доступ открыт. Нажмите /start")
+        except Exception:
+            pass
+    else:
+        await q.edit_message_text(f"❌ Отклонено: {uid}")
+
+async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    ids = sorted(load_allowed() | STATIC_ALLOWED)
+    body = "\n".join(f"• {i}" for i in ids) or "— пока никого"
+    await update.message.reply_text(
+        f"Одобренные пользователи:\n{body}\n\nУбрать доступ: /remove ID")
+
+async def remove_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not ctx.args or not ctx.args[0].lstrip("-").isdigit():
+        return await update.message.reply_text("Формат: /remove 123456789")
+    uid = int(ctx.args[0])
+    if uid in ADMIN_IDS or uid in STATIC_ALLOWED:
+        return await update.message.reply_text(
+            "Этот пользователь задан в переменных окружения (ADMIN_IDS / ALLOWED_IDS), "
+            "убрать его можно только там.")
+    ids = load_allowed()
+    if uid not in ids:
+        return await update.message.reply_text("Такого ID нет в списке.")
+    ids.discard(uid)
+    save_allowed(ids)
+    ctx.bot_data.get("requested", set()).discard(uid)
+    await update.message.reply_text(f"Доступ убран: {uid}")
+
+def _is_admin(update):
+    return update.effective_user.id in ADMIN_IDS
+
+async def alias_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/alias ДМ = Джин на малине — запомнить написание и склеить в текущей ревизии."""
+    if not _is_admin(update):
+        return
+    raw = " ".join(ctx.args) if ctx.args else ""
+    if "=" not in raw:
+        return await update.message.reply_text(
+            "Формат: /alias как_пишут = Каноническое название\n"
+            "Например: /alias ДМ = Джин на малине\n"
+            "Несколько написаний сразу: /alias ДМ; малина лайм = Джин на малине")
+    left, right = (x.strip() for x in raw.split("=", 1))
+    variants = [v.strip() for v in left.split(";") if v.strip()]
+    if not variants or not right:
+        return await update.message.reply_text("Пусто слева или справа от «=».")
+    refresh_products()
+    canonical = next((k for k in PRODUCTS if canon(k) == canon(right)), right)
+    lst = PRODUCTS.setdefault(canonical, [])
+    for v in variants:
+        if v not in lst and v != canonical:
+            lst.append(v)
+    save_products()
+    msg = f"✅ «{canonical}» ← {', '.join(variants)}"
+    data = load_revisions()
+    sid = data.get("active")
+    if sid and sid in data["sessions"]:
+        n = merge_session(data["sessions"][sid])
+        save_revisions(data)
+        msg += f"\nВ текущей ревизии склеено строк: {n}"
+    await update.message.reply_text(msg)
+
+async def merge_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/merge — пересобрать активную ревизию по словарю (после ручной правки products.json)."""
+    if not _is_admin(update):
+        return
+    refresh_products()
+    data = load_revisions()
+    sid = data.get("active")
+    if not sid or sid not in data["sessions"]:
+        return await update.message.reply_text("Активной ревизии нет. Откройте её через «Список ревизий».")
+    n = merge_session(data["sessions"][sid])
+    save_revisions(data)
+    await update.message.reply_text(f"Готово. Склеено строк: {n}")
+
+async def products_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    refresh_products()
+    if not PRODUCTS:
+        return await update.message.reply_text("Словарь пуст. Добавляйте: /alias ДМ = Джин на малине")
+    lines = [f"• {k} ← {', '.join(v) or '—'}" for k, v in PRODUCTS.items()]
+    await update.message.reply_text("\n".join(lines)[:4000])
+
+def main():
+    app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
+    if not ADMIN_IDS:
+        print("[доступ] ВНИМАНИЕ: ADMIN_IDS не задан, бот закрыт для всех")
+    app.add_handler(TypeHandler(Update, gatekeeper), group=-1)
+    app.add_handler(CallbackQueryHandler(on_access, pattern=r"^acc\|"))
+    app.add_handler(CommandHandler("users", users_cmd))
+    app.add_handler(CommandHandler("remove", remove_cmd))
+    app.add_handler(CommandHandler("alias", alias_cmd))
+    app.add_handler(CommandHandler("merge", merge_cmd))
+    app.add_handler(CommandHandler("products", products_cmd))
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("menu", menu))
+    app.add_handler(CommandHandler("rev", rev_cmd))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()

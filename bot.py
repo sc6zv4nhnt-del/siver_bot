@@ -196,14 +196,15 @@ def find_existing(items, name: str):
 
 PRODUCTS_FILE = "products.json"
 PRODUCTS = {}
+ARTICLES = {}      # {"Каноническое название": "артикул"}
 _products_mtime = 0.0
 
 def refresh_products():
-    global PRODUCTS, _products_mtime
+    global PRODUCTS, ARTICLES, _products_mtime
     try:
         mtime = os.path.getmtime(PRODUCTS_FILE)
     except OSError:
-        PRODUCTS = {}
+        PRODUCTS, ARTICLES = {}, {}
         return
     if mtime == _products_mtime:
         return
@@ -212,7 +213,14 @@ def refresh_products():
         with open(PRODUCTS_FILE, encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            PRODUCTS = {k: [str(a) for a in (v or [])] for k, v in data.items()}
+            PRODUCTS, ARTICLES = {}, {}
+            for k, v in data.items():
+                if isinstance(v, dict):        # новый формат: {"article": "...", "aliases": [...]}
+                    PRODUCTS[k] = [str(a) for a in (v.get("aliases") or [])]
+                    if v.get("article") not in (None, ""):
+                        ARTICLES[k] = str(v["article"]).strip()
+                else:                          # старый формат: просто список написаний
+                    PRODUCTS[k] = [str(a) for a in (v or [])]
     except Exception as e:
         print(f"[словарь] ошибка в {PRODUCTS_FILE}: {e}")
 
@@ -220,9 +228,19 @@ def save_products():
     global _products_mtime
     tmp = PRODUCTS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(PRODUCTS, f, ensure_ascii=False, indent=2)
+        out = {k: ({"article": ARTICLES[k], "aliases": v} if k in ARTICLES else v)
+               for k, v in PRODUCTS.items()}
+        json.dump(out, f, ensure_ascii=False, indent=2)
     os.replace(tmp, PRODUCTS_FILE)
     _products_mtime = os.path.getmtime(PRODUCTS_FILE)
+
+def article_of(name: str) -> str:
+    """Артикул позиции по её названию (точное совпадение, потом по каноническому виду)."""
+    refresh_products()
+    if name in ARTICLES:
+        return ARTICLES[name]
+    c = canon(name)
+    return next((a for k, a in ARTICLES.items() if canon(k) == c), "")
 
 def resolve(name: str):
     """Каноническое название из словаря или None. Сначала точное совпадение, потом похожее."""
@@ -376,12 +394,12 @@ async def send_report(ctx, sess, sid: str):
     if not ADMIN_IDS:
         return
     items = session_items(sess)
-    summary = [["Позиция", "Литры", "Вводов", "Кто вводил", "Варианты написания"]]
+    summary = [["Позиция", "Артикул", "Литры", "Вводов", "Кто вводил", "Варианты написания"]]
     for i in items:
-        summary.append([i["name"], ru(i["volume_l"]), i.get("entries", 1),
+        summary.append([i["name"], article_of(i["name"]), ru(i["volume_l"]), i.get("entries", 1),
                         ", ".join(dict.fromkeys(i.get("by", []))),
                         ", ".join(i.get("aliases", []))])
-    summary.append(["ИТОГО", ru(session_total(sess)), "", "", ""])
+    summary.append(["ИТОГО", "", ru(session_total(sess)), "", "", ""])
     raw = [["Время", "Кто", "Как ввёл", "Литры"]]
     raw += [[e["t"], e["who"], e["raw"], ru(e["vol"])] for e in sess.get("log", [])]
 
@@ -472,7 +490,9 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if err:
         await update.message.reply_text(
             f"Ошибка в cocktails.json:\n{err}\n\nИспользую прошлую версию рецептов.")
-    await update.message.reply_text
+    await update.message.reply_text(
+        f"Коктейлей в базе: {len(COCKTAILS)} 👇",
+        reply_markup=main_reply_kb())
     await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
 
 async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1001,7 +1021,8 @@ async def products_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_products()
     if not PRODUCTS:
         return await update.message.reply_text("Словарь пуст. Добавляйте: /alias ДМ = Джин на малине")
-    lines = [f"• {k} ← {', '.join(v) or '—'}" for k, v in PRODUCTS.items()]
+    lines = [f"• {k}" + (f" [арт. {ARTICLES[k]}]" if k in ARTICLES else "")
+             + f" ← {', '.join(v) or '—'}" for k, v in PRODUCTS.items()]
     await update.message.reply_text("\n".join(lines)[:4000])
 
 def main():

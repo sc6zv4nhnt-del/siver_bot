@@ -1,0 +1,8 @@
+.env
+venv/
+start.sh
+__pycache__/
+users.json
+revisions.json
+.vscode/
+.DS_Store

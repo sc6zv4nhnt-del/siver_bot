@@ -522,7 +522,7 @@ def rev_work_kb():
         [InlineKeyboardButton("🏁 Завершить ревизию", callback_data="rev|done")],
     ])
 
-def rev_list_kb(data):
+def rev_list_kb(data, is_admin=False, delete_mode=False):
     sessions = data.get("sessions", {})
     rows = []
     for sid in reversed(list(sessions.keys())):
@@ -530,8 +530,13 @@ def rev_list_kb(data):
         n = len(s.get("items", {}))
         mark = "🟢 " if sid == data.get("active") else ""
         label = f"{mark}{s.get('started_at', sid)} · {n} поз. · {ru(session_total(s))} л"
-        rows.append([InlineKeyboardButton(label[:60], callback_data=f"rev|view|{sid}")])
-    rows.append([InlineKeyboardButton("← Назад", callback_data="rev|menu")])
+        if delete_mode:
+            rows.append([InlineKeyboardButton(("🗑 " + label)[:60], callback_data=f"rev|delask|{sid}")])
+        else:
+            rows.append([InlineKeyboardButton(label[:60], callback_data=f"rev|view|{sid}")])
+    if is_admin and sessions and not delete_mode:
+        rows.append([InlineKeyboardButton("🗑 Удалить ревизию", callback_data="rev|delmenu")])
+    rows.append([InlineKeyboardButton("← Назад", callback_data="rev|list" if delete_mode else "rev|menu")])
     return InlineKeyboardMarkup(rows)
 
 # ---------- обработчики ----------
@@ -654,7 +659,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     [[InlineKeyboardButton("← Назад", callback_data="rev|menu")]]))
             return
         await q.edit_message_text("Выберите ревизию:",
-                                  reply_markup=rev_list_kb(data))
+                                  reply_markup=rev_list_kb(data, q.from_user.id in ADMIN_IDS))
 
     elif d.startswith("rev|view|"):
         sid = d.split("|", 2)[2]
@@ -734,6 +739,46 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         save_revisions(data)
         await q.message.reply_text(f"↩️ Пачка отменена: {len(mine)} строк.",
                                    reply_markup=rev_work_kb())
+
+    elif d.startswith("rev|del"):
+        if q.from_user.id not in ADMIN_IDS:
+            return await q.message.reply_text("Удалять ревизии может только админ.")
+        data = load_revisions()
+        parts = d.split("|")
+        action, sid = parts[1], (parts[2] if len(parts) > 2 else "")
+        if action == "delmenu":
+            return await q.edit_message_text("🗑 Какую ревизию удалить? (потом попрошу подтвердить)",
+                                             reply_markup=rev_list_kb(data, True, True))
+        sess = data["sessions"].get(sid)
+        if not sess:
+            return await q.edit_message_text("Такой ревизии уже нет.", reply_markup=rev_list_kb(data, True))
+        if action == "delask":
+            return await q.edit_message_text(
+                session_text(sess, "Удалить эту ревизию?") +
+                ("\n\n⚠️ Это текущая открытая ревизия." if sid == data.get("active") else ""),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Да, удалить", callback_data=f"rev|delyes|{sid}")],
+                    [InlineKeyboardButton("← Не удалять", callback_data="rev|delmenu")]]))
+        if action == "delyes":
+            trash_path = _data("revisions_deleted.json")          # удалённое не пропадает насовсем
+            try:
+                with open(trash_path, encoding="utf-8") as f:
+                    trash = json.load(f)
+            except Exception:
+                trash = {}
+            sess["deleted_at"] = datetime.now().strftime("%d.%m.%Y %H:%M")
+            sess["deleted_by"] = q.from_user.first_name or "—"
+            trash[sid] = sess
+            with open(trash_path, "w", encoding="utf-8") as f:
+                json.dump(trash, f, ensure_ascii=False, indent=1)
+            del data["sessions"][sid]
+            if data.get("active") == sid:
+                data["active"] = None
+                ctx.user_data.pop("mode", None)
+            save_revisions(data)
+            return await q.edit_message_text(
+                "🗑 Ревизия удалена. Копия сохранена в revisions_deleted.json.",
+                reply_markup=rev_list_kb(data, True) if data["sessions"] else rev_menu_kb())
 
     elif d == "rev|done":
         data = load_revisions()
@@ -1145,7 +1190,7 @@ except Exception:
 
 WORKERS = {
     "mikhail": {"name": "Михаил", "id": 673200483},
-    "timofey": {"name": "Тимофей", "id": 333805129},      # админ
+    "tim": {"name": "Тим", "id": 333805129},      # админ
 }
 HOURS_FILE = _data("work_hours.json")
 HOURS_LOG = _data("work_hours_log.jsonl")

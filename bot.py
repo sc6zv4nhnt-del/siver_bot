@@ -1041,7 +1041,7 @@ except Exception:
 
 WORKERS = {
     "mikhail": {"name": "Михаил", "id": 673200483},
-    "tim": {"name": "Тим", "id": 333805129},      # админ
+    "tim": {"name": "Тимофей", "id": 333805129},      # админ
 }
 HOURS_FILE = "work_hours.json"
 HOURS_LOG = "work_hours_log.jsonl"
@@ -1220,7 +1220,7 @@ def _owner_ok(key: str, uid: int) -> bool:
 async def hours_open(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for k in ("wh_profile", "wh_pending"):
         ctx.user_data.pop(k, None)
-    await update.message.reply_text("⏱ Учёт рабочих часов. Выберите профиль:", reply_markup=profile_kb())
+    await update.message.reply_text("⏱ Учёт рабочих часов. Выбери профиль:", reply_markup=profile_kb())
 
 async def on_hours_button(q, ctx, d: str):
     parts = d.split("|")
@@ -1230,7 +1230,7 @@ async def on_hours_button(q, ctx, d: str):
     uid = q.from_user.id
     if action == "profiles":
         ctx.user_data.pop("mode", None)
-        return await _safe_edit(q, "⏱ Учёт рабочих часов. Выберите профиль:", profile_kb())
+        return await _safe_edit(q, "⏱ Учёт рабочих часов. Выбери профиль:", profile_kb())
     if not _owner_ok(key, uid):
         ctx.user_data.pop("mode", None)
         return await q.message.reply_text(NO_ACCESS, reply_markup=profile_kb())
@@ -1240,7 +1240,7 @@ async def on_hours_button(q, ctx, d: str):
     if action in ("pick", "menu"):
         ctx.user_data.pop("mode", None)
         ctx.user_data["wh_profile"] = key
-        return await _safe_edit(q, f"⏱ {name}. Выберите действие:", worker_kb(key))
+        return await _safe_edit(q, f"⏱ {name}. Выбери действие:", worker_kb(key))
 
     if action == "in":
         ctx.user_data["wh_profile"] = key
@@ -1249,7 +1249,7 @@ async def on_hours_button(q, ctx, d: str):
         extra = (f"\nСейчас после полуночи, часы запишутся на {_fmt_date(eff.isoformat())}."
                  if now.hour < CUTOFF_HOUR else "")
         return await _safe_edit(
-            q, f"✍️ {name}, сколько часов вы отработали?\nНапишите число, например: 12 или 8,5\n"
+            q, f"{name}, сколько часов отработал?\nНапиши число, например: 12 или 8,5\n"
                f"Запишу на {_fmt_date(eff.isoformat())}.{extra}",
             InlineKeyboardMarkup([[InlineKeyboardButton("← Меню", callback_data=f"wh|menu|{key}")]]))
 
@@ -1267,7 +1267,7 @@ async def on_hours_button(q, ctx, d: str):
                 for dt, h in sorted(ent.items(), reverse=True)[:12]]
         rows.append([InlineKeyboardButton("← Статистика", callback_data=f"wh|stat|{key}|{ym}")])
         return await _safe_edit(
-            q, "✏️ Выберите дату кнопкой или напишите дату и часы, например: 03.12 8\n"
+            q, "Выбери дату кнопкой или напиши дату и часы, например: 03.12 8\n"
                "(так можно исправить любой день, в том числе пустой). Старые значения сохраняются в журнале.",
             InlineKeyboardMarkup(rows))
 
@@ -1277,18 +1277,18 @@ async def on_hours_button(q, ctx, d: str):
         ctx.user_data["wh_edit_date"] = arg
         cur = load_hours().get(key, {}).get(arg, {}).get("hours")
         return await _safe_edit(
-            q, f"{_fmt_date(arg)}: сейчас {ru(cur) + ' ч' if cur is not None else 'пусто'}.\nНапишите новое количество часов:",
+            q, f"{_fmt_date(arg)}: сейчас {ru(cur) + ' ч' if cur is not None else 'пусто'}.\nНапиши новое количество часов:",
             InlineKeyboardMarkup([[InlineKeyboardButton("← Отмена", callback_data=f"wh|stat|{key}")]]))
 
     if action in ("rep", "add", "cancel"):
         pend = ctx.user_data.pop("wh_pending", None)
         ctx.user_data.pop("mode", None)
         if action == "cancel" or not pend:
-            return await _safe_edit(q, "Отменено.", worker_kb(key))
+            return await _safe_edit(q, "Отменено", worker_kb(key))
         cur = load_hours().get(key, {}).get(pend["date"], {}).get("hours", 0)
         new = pend["hours"] if action == "rep" else cur + pend["hours"]
         if new > 24:
-            return await _safe_edit(q, f"Получилось бы {ru(new)} ч, это больше суток. Ничего не записано.", worker_kb(key))
+            return await _safe_edit(q, f"Получилось бы {ru(new)} ч, это больше суток. Ничего не записано", worker_kb(key))
         set_hours(key, uid, pend["date"], new, "replace" if action == "rep" else "add", pend["raw"])
         return await _safe_edit(q, _saved_text(key, pend["date"], new, now), worker_kb(key))
 
@@ -1310,7 +1310,7 @@ async def hours_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     if mode == "wh_in":
         h = parse_hours(text)
         if h is None:
-            return await update.message.reply_text("Не понял. Напишите число часов от 0 до 24, например: 12 или 8,5")
+            return await update.message.reply_text("Не понял. Напиши число часов от 0 до 24, например: 12 или 8,5")
         date_iso = effective_date(now).isoformat()
         cur = load_hours().get(key, {}).get(date_iso, {}).get("hours")
         if cur:
@@ -1320,7 +1320,7 @@ async def hours_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
                 [InlineKeyboardButton(f"Прибавить (будет {ru(cur + h)} ч)", callback_data=f"wh|add|{key}")],
                 [InlineKeyboardButton("Отмена", callback_data=f"wh|cancel|{key}")]])
             return await update.message.reply_text(
-                f"На {_fmt_date(date_iso)} уже записано {ru(cur)} ч. Вы ввели {ru(h)} ч. Что сделать?", reply_markup=kb)
+                f"На {_fmt_date(date_iso)} уже записано {ru(cur)} ч. Ты ввёл {ru(h)} ч. Что сделать?", reply_markup=kb)
         set_hours(key, uid, date_iso, h, "set", text)
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text(_saved_text(key, date_iso, h, now), reply_markup=worker_kb(key))
@@ -1338,7 +1338,7 @@ async def hours_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
         h = parse_hours(text)
         d = ctx.user_data.get("wh_edit_date")
         if h is None:
-            return await update.message.reply_text("Не понял. Напишите число часов от 0 до 24.")
+            return await update.message.reply_text("Не понял. Напиши число часов от 0 до 24.")
         set_hours(key, uid, d, h, "edit", text)
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text(_saved_text(key, d, h, now), reply_markup=worker_kb(key))
@@ -1367,11 +1367,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if text == BTN_CALC:
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text(
-            "Выберите коктейль для расчёта:", reply_markup=list_kb("calc"))
+            "Выбери коктейль для расчёта:", reply_markup=list_kb("calc"))
 
     if text == BTN_REV:
         ctx.user_data.pop("mode", None)
-        return await update.message.reply_text("Ревизия склада. Выберите действие:",
+        return await update.message.reply_text("Ревизия бара. Выбери действие:",
                                                reply_markup=rev_menu_kb())
     if text == BTN_HOURS:
         ctx.user_data.pop("mode", None)
@@ -1380,7 +1380,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if text in (BTN_NASTOYKI, OLD_BTN_NASTOYKI):
         ctx.user_data.pop("mode", None)
         if text == OLD_BTN_NASTOYKI:
-            await update.message.reply_text("Меню обновлено 👇", reply_markup=main_reply_kb())
+            await update.message.reply_text("Меню обновлено", reply_markup=main_reply_kb())
         return await open_section(update, ctx)
 
     if ctx.user_data.get("mode") == "pw_section":
@@ -1396,7 +1396,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if mode in ("inf_search", "inf_vol"):
         if not section_open(update.effective_user.id):
             ctx.user_data.pop("mode", None)
-            return await update.message.reply_text("🔒 Раздел закрыт. Нажмите «⚙️ Системное».")
+            return await update.message.reply_text("🔒 Раздел закрыт. Нажми «⚙️ Системное».")
         return await on_infusion_text(update, ctx, text)
 
     # ---------- ввод позиции ревизии ----------
@@ -1406,7 +1406,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not sid or sid not in data["sessions"]:
             ctx.user_data.pop("mode", None)
             return await update.message.reply_text(
-                "Ревизия не активна.\nНажмите «📋 Ревизия» → «Начать ревизию».",
+                "Ревизия не активна.\nНажми «📋 Ревизия» → «Начать ревизию».",
                 reply_markup=rev_menu_kb())
         lines = [l.strip() for l in text.splitlines() if l.strip()]
         sess = data["sessions"][sid]

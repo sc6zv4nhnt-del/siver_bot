@@ -7,3 +7,6 @@ revisions.json
 .vscode/
 .DS_Store
 access.json
+sections_access.json
+work_hours.json
+work_hours_log.json

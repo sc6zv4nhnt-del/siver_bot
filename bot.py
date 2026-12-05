@@ -1145,7 +1145,7 @@ except Exception:
 
 WORKERS = {
     "mikhail": {"name": "Михаил", "id": 673200483},
-    "tim": {"name": "Тим", "id": 333805129},      # админ
+    "timofey": {"name": "Тимофей", "id": 333805129},      # админ
 }
 HOURS_FILE = _data("work_hours.json")
 HOURS_LOG = _data("work_hours_log.jsonl")

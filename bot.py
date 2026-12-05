@@ -550,7 +550,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif d == "rev|menu":
         ctx.user_data.pop("mode", None)
-        await q.edit_message_text("Ревизия бара. Выберите действие:",
+        await q.edit_message_text("Ревизия бара. Выбери действие:",
                                   reply_markup=rev_menu_kb())
 
     elif d == "rev|start":
@@ -595,7 +595,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("← Назад", callback_data="rev|menu")]]))
             return
-        await q.edit_message_text("Выберите ревизию:",
+        await q.edit_message_text("Выбери ревизию:",
                                   reply_markup=rev_list_kb(data))
 
     elif d.startswith("rev|view|"):
@@ -613,7 +613,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             other = data["sessions"][active]
             await q.edit_message_text(
                 f"Сейчас идёт ревизия от {other.get('started_at', '—')}.\n"
-                "Сначала завершите её, потом откройте эту.",
+                "Сначала заверши её, потом открой эту.",
                 reply_markup=rev_work_kb())
             return
 
@@ -653,7 +653,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         idx = next((i for i in range(len(log) - 1, -1, -1)
                     if log[i].get("uid") == q.from_user.id), None)
         if idx is None:
-            return await q.message.reply_text("У вас нет записей для отмены.")
+            return await q.message.reply_text("Нет записей для отмены.")
         e = log.pop(idx)
         _revert_entry(sess, e)
         save_revisions(data)
@@ -918,7 +918,7 @@ def inf_kb(names, page=0, paged=True):
         rows.append([InlineKeyboardButton("📋 Весь список", callback_data="inf|page|0")])
     return InlineKeyboardMarkup(rows)
 
-INF_HINT = "Выберите настойку из списка или напишите название для поиска 👇"
+INF_HINT = "Выбери из списка или напиши название для поиска"
 
 async def show_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_infusions()
@@ -949,7 +949,7 @@ async def on_infusion_button(q, ctx, d: str):
         ctx.user_data["inf_pending"] = name
         return await q.edit_message_text(
             f"{INFUSIONS[name].get('emoji', '🧪')} «{name}»\n"
-            "Какой объём настойки нужен? Напишите число, например: 3 (литры) или 500 мл",
+            "Какой объём настойки нужен? Напиши число в литрах или миллилитрах",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("← К списку", callback_data="inf|page|0")]]))
 
@@ -962,7 +962,7 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
         if not name or name not in INFUSIONS:
             ctx.user_data["mode"] = "inf_search"
             return await update.message.reply_text(
-                "Выберите настойку из списка 👇", reply_markup=inf_kb(list(INFUSIONS), 0))
+                "Выберите настойку из списка", reply_markup=inf_kb(list(INFUSIONS), 0))
         ml = parse_volume(text)
         if not ml or ml <= 0:
             return await update.message.reply_text("Не понял объём. Например: 3 или 500 мл")
@@ -975,10 +975,10 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
     found = inf_search(text)
     if not found:
         return await update.message.reply_text(
-            "Ничего не нашёл. Попробуйте другое слово или откройте весь список.",
+            "Ничего не нашёл. Попробуй другое слово или открой весь список.",
             reply_markup=inf_kb(list(INFUSIONS), 0))
     await update.message.reply_text(
-        f"Найдено: {len(found)}. Выберите 👇" if len(found) > 1 else "Нашёл 👇",
+        f"Найдено: {len(found)}. Выбирай" if len(found) > 1 else "Нашёл",
         reply_markup=inf_kb(found, paged=False))
 
 async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -990,7 +990,7 @@ async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     left = _lock_left(ctx, uid)
     if left:
         return await update.message.reply_text(
-            f"⏳ Слишком много неверных попыток. Попробуйте через {left // 60 + 1} мин.")
+            f"⏳ Слишком много неверных попыток. Попробуй через {left // 60 + 1} мин.")
     ctx.user_data["mode"] = "pw_section"
     await update.message.reply_text("🔒 Раздел закрыт. Введите пароль:")
 
@@ -1004,7 +1004,7 @@ async def check_section_password(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
     if left:
         ctx.user_data.pop("mode", None)
         return await ctx.bot.send_message(
-            uid, f"⏳ Слишком много неверных попыток. Попробуйте через {left // 60 + 1} мин.")
+            uid, f"⏳ Слишком много неверных попыток. Попробуй через {left // 60 + 1} мин.")
     if SECTION_PASS and hmac.compare_digest(text.encode(), SECTION_PASS.encode()):
         ids = _load_section_ids()
         ids.add(uid)
@@ -1055,7 +1055,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if mode in ("inf_search", "inf_vol"):
         if not section_open(update.effective_user.id):
             ctx.user_data.pop("mode", None)
-            return await update.message.reply_text("🔒 Раздел закрыт. Нажмите «⚙️ Системное».")
+            return await update.message.reply_text("🔒 Раздел закрыт. Нажми «⚙️ Системное».")
         return await on_infusion_text(update, ctx, text)
 
     # ---------- ввод позиции ревизии ----------
@@ -1065,7 +1065,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not sid or sid not in data["sessions"]:
             ctx.user_data.pop("mode", None)
             return await update.message.reply_text(
-                "Ревизия не активна.\nНажмите «📋 Ревизия» → «Начать ревизию».",
+                "Ревизия не активна.\nНажми «📋 Ревизия» → «Начать ревизию».",
                 reply_markup=rev_menu_kb())
         lines = [l.strip() for l in text.splitlines() if l.strip()]
         sess = data["sessions"][sid]
@@ -1086,7 +1086,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             added, it = r["msg"], r["it"]
             if r["assumed_ml"]:
                 added += ("\n⚠️ Число без единиц и ≥ 100 — принял как мл. "
-                          "Если это были литры, нажмите «Отменить» и напишите «… 400 л».")
+                          "Если это были литры, нажми «Отменить» и напиши «… 400 л».")
             tail = f"Итого по позиции: {ru(it['volume_l'])} л"
             if it.get("entries", 1) > 1:
                 tail += f" ({it['entries']} ввода)"
@@ -1128,14 +1128,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "Выберите коктейль кнопкой внизу 👇", reply_markup=main_reply_kb())
         ml = parse_volume(text)
         if not ml or ml <= 0:
-            return await update.message.reply_text("Не понял объём. Например: 0.5 или 500")
+            return await update.message.reply_text("Не понял объём. Пиши 0.5 или 500")
         await update.message.reply_text(recipe_text(name, ml))
         return await update.message.reply_text(
             f"Можно ввести другой объём для «{name}» или выбрать другой коктейль.",
             reply_markup=list_kb("calc"))
 
     return await update.message.reply_text(
-        "Выберите кнопку внизу 👇", reply_markup=main_reply_kb())
+        "Выбери кнопку", reply_markup=main_reply_kb())
 
 # ---------- доступ только для одобренных ----------
 
@@ -1210,7 +1210,7 @@ async def on_access(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         save_allowed(ids)
         await q.edit_message_text(f"✅ Доступ одобрен: {uid}")
         try:
-            await ctx.bot.send_message(uid, "✅ Доступ открыт. Нажмите /start")
+            await ctx.bot.send_message(uid, "✅ Доступ открыт. Нажми /start")
         except Exception:
             pass
     else:
@@ -1283,7 +1283,7 @@ async def merge_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     data = load_revisions()
     sid = data.get("active")
     if not sid or sid not in data["sessions"]:
-        return await update.message.reply_text("Активной ревизии нет. Откройте её через «Список ревизий».")
+        return await update.message.reply_text("Активной ревизии нет. Открой её через «Список ревизий».")
     n = merge_session(data["sessions"][sid])
     save_revisions(data)
     await update.message.reply_text(f"Готово. Склеено строк: {n}")
@@ -1293,7 +1293,7 @@ async def products_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     refresh_products()
     if not PRODUCTS:
-        return await update.message.reply_text("Словарь пуст. Добавляйте: /alias ДМ = Джин на малине")
+        return await update.message.reply_text("Словарь пуст. Добавляй: /alias ДМ = Джин на малине")
     lines = [f"• {k}" + (f" [арт. {ARTICLES[k]}]" if k in ARTICLES else "")
              + f" ← {', '.join(v) or '—'}" for k, v in PRODUCTS.items()]
     await update.message.reply_text("\n".join(lines)[:4000])

@@ -1448,7 +1448,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         head = f"📥 Принято {ok_n} из {len(lines)} · +{ru(total)} л"
         foot = f"Всего в ревизии: {ru(session_total(sess))} л"
         if ok_n < len(lines):
-            foot += "\nПовторите только строки с ❌."
+            foot += "\nПовтори только строки с ❌."
         kb = rev_work_kb()
         if ok_n:
             kb = InlineKeyboardMarkup(
@@ -1466,7 +1466,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not name or name not in COCKTAILS:
             ctx.user_data.pop("mode", None)
             return await update.message.reply_text(
-                "Выберите коктейль кнопкой внизу 👇", reply_markup=main_reply_kb())
+                "Выбери коктейль кнопкой внизу", reply_markup=main_reply_kb())
         ml = parse_volume(text)
         if not ml or ml <= 0:
             return await update.message.reply_text("Не понял объём. Например: 0.5 или 500")
@@ -1476,7 +1476,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             reply_markup=list_kb("calc"))
 
     return await update.message.reply_text(
-        "Выберите кнопку внизу 👇", reply_markup=main_reply_kb())
+        "Выбери кнопку внизу", reply_markup=main_reply_kb())
 
 # ---------- доступ только для одобренных ----------
 
@@ -1634,7 +1634,7 @@ async def products_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     refresh_products()
     if not PRODUCTS:
-        return await update.message.reply_text("Словарь пуст. Добавляйте: /alias ДМ = Джин на малине")
+        return await update.message.reply_text("Словарь пуст. Добавляй: /alias ДМ = Джин на малине")
     lines = [f"• {k}" + (f" [арт. {ARTICLES[k]}]" if k in ARTICLES else "")
              + f" ← {', '.join(v) or '—'}" for k, v in PRODUCTS.items()]
     await update.message.reply_text("\n".join(lines)[:4000])

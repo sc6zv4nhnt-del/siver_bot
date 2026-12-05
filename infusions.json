@@ -1,0 +1,22 @@
+{
+  "Апельсиновая": {
+    "emoji": "🍊",
+    "base_l": 1,
+    "ingredients": [
+      {"name": "Водка Lab40", "amount": 1.0, "unit": "л"},
+      {"name": "Апельсин", "amount": 1.0, "unit": "кг"},
+      {"name": "Сахар", "amount": 0.1, "unit": "кг"},
+      {"name": "Лимон", "amount": 0.08, "unit": "кг"}
+    ]
+  },
+  "Грейпфрутовая": {
+    "emoji": "🍊",
+    "base_l": 1,
+    "ingredients": [
+      {"name": "Водка Lab40", "amount": 0.833, "unit": "л"},
+      {"name": "Грейпфрут", "amount": 0.833, "unit": "кг"},
+      {"name": "Сахар", "amount": 0.083, "unit": "кг"},
+      {"name": "Лимон", "amount": 0.083, "unit": "кг"}
+    ]
+  }
+}

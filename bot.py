@@ -1,4 +1,4 @@
-import csv, difflib, hmac, io, json, os, re, time, uuid
+import csv, difflib, hashlib, hmac, io, json, os, re, time, uuid
 from telegram.ext import ApplicationHandlerStop, TypeHandler
 from datetime import datetime
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -423,7 +423,8 @@ async def send_report(ctx, sess, sid: str):
 BTN_COCKTAILS = "🍹 Коктейли"
 BTN_CALC = "🧮 Калькулятор премиксов"
 BTN_REV = "💀 Ревизия"
-BTN_NASTOYKI = "Пока не готово"
+BTN_NASTOYKI = "⚙️ Системное"
+OLD_BTN_NASTOYKI = "Пока не готово"   # у кого осталась старая клавиатура
 
 def main_reply_kb():
     return ReplyKeyboardMarkup(
@@ -507,11 +508,16 @@ async def rev_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_cocktails()
     q = update.callback_query
-    await q.answer()
     d = q.data
+    if d.startswith("inf|") and not section_open(q.from_user.id):
+        return await q.answer("🔒 Нет доступа", show_alert=True)
+    await q.answer()
 
     if d == "noop":
         return
+
+    if d.startswith("inf|"):
+        return await on_infusion_button(q, ctx, d)
 
     if d.startswith("list|"):
         mode = d.split("|", 1)[1]
@@ -792,13 +798,193 @@ def _lock_left(ctx, uid: int) -> int:
     st = ctx.bot_data.setdefault("pw_fail", {}).get(uid)
     return max(0, int(st["until"] - time.time())) if st else 0
 
-async def show_section(update: Update):
-    await update.message.reply_text("В аквапарке реально охуенно, реально охуенно\nНу реально правда охуенно\nВ аквапарке горки, джакузи, ванны и фонтан\nС детьми были там вчера")
+# (show_section определён ниже, в блоке настоек)
+
+# ---------- раздел «Системное»: настойки (infusions.json) ----------
+# { "Настойка Облепиха": { "emoji": "🍊", "base_l": 1,
+#     "ingredients": [ {"name": "Водка Тундра", "amount": 0.8, "unit": "л"},
+#                      {"name": "Облепиха", "amount": 500, "unit": "г"} ],
+#     "method": "Залить, настоять 7 дней…" } }
+# amount — сколько нужно на base_l литров готовой настойки (по умолчанию на 1 л).
+
+INFUSIONS_FILE = "infusions.json"
+INFUSIONS = {}
+_inf_mtime = 0.0
+_inf_error = None
+INF_PAGE = 8
+
+def refresh_infusions():
+    global INFUSIONS, _inf_mtime, _inf_error
+    try:
+        mtime = os.path.getmtime(INFUSIONS_FILE)
+    except OSError as e:
+        return str(e)
+    if mtime == _inf_mtime:
+        return _inf_error
+    _inf_mtime = mtime
+    try:
+        with open(INFUSIONS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("в корне файла должен быть объект { ... }")
+        INFUSIONS = data
+        _inf_error = None
+    except Exception as e:
+        _inf_error = str(e)
+        print(f"[настойки] ошибка в {INFUSIONS_FILE}: {e}")
+    return _inf_error
+
+refresh_infusions()
+
+def inf_id(name: str) -> str:
+    return hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+
+def inf_by_id(iid: str):
+    return next((n for n in INFUSIONS if inf_id(n) == iid), None)
+
+def _round_small(x: float) -> float:
+    """Округление для г и мл: от 100 — до 5, от 10 — до целых, меньше — до десятых."""
+    if x >= 100:
+        return round(x / 5) * 5
+    if x >= 10:
+        return round(x)
+    return round(x, 1)
+
+def fmt_inf_amount(amount: float, unit: str) -> str:
+    """Количество в удобных единицах и с разумным округлением: 2,499 л -> 2,5 л; 249 г -> 250 г."""
+    u = unit.strip().lower()
+    if u in ("л", "l", "мл", "ml"):
+        small, big, small_u, big_u = amount * (1000 if u in ("л", "l") else 1), None, "мл", "л"
+    elif u in ("кг", "г", "гр"):
+        small, big, small_u, big_u = amount * (1000 if u == "кг" else 1), None, "г", "кг"
+    else:
+        return f"{ru(round(amount, 1))} {unit}".strip()
+    r = _round_small(small)
+    if r >= 1000:
+        return f"{ru(round(small / 1000, 2))} {big_u}"
+    return f"{ru(r)} {small_u}"
+
+def inf_recipe_text(name: str, liters: float) -> str:
+    c = INFUSIONS[name]
+    lines = [f"{c.get('emoji', '🧪')} Для {ru(liters)} л настойки «{name}»:", ""]
+    ingredients = c.get("ingredients") or []
+    if not ingredients:
+        return "\n".join(lines + ["Состав пока не заполнен."])
+    base = float(c.get("base_l") or 1)
+    k = liters / base
+    for i in ingredients:
+        lines.append(f"• {i['name']} — {fmt_inf_amount(float(i['amount']) * k, i.get('unit', ''))}")
+    if c.get("note"):
+        lines += ["", c["note"]]
+    if c.get("method"):
+        lines += ["", "📋 Приготовление:", c["method"]]
+    return "\n".join(lines)
+
+def inf_search(query: str):
+    """Названия настоек, подходящие под запрос: слова запроса — начало слов названия (с опечатками)."""
+    q_words = [w for w in canon(query)[2] if w]
+    if not q_words:
+        return []
+    found = []
+    for name in INFUSIONS:
+        n_words = canon(name)[2] + [w for w in re.findall(r"[a-zа-я0-9]+", name.lower())]
+        ok = True
+        for qw in q_words:
+            if not any(nw.startswith(qw) or qw.startswith(nw) and len(nw) >= 4
+                       or (len(qw) >= 4 and len(nw) >= 4
+                           and difflib.SequenceMatcher(None, qw, nw).ratio() >= SIMILARITY)
+                       for nw in n_words):
+                ok = False
+                break
+        if ok:
+            found.append(name)
+    return found
+
+def inf_kb(names, page=0, paged=True):
+    rows = []
+    chunk = names[page * INF_PAGE:(page + 1) * INF_PAGE] if paged else names[:INF_PAGE * 2]
+    for n in chunk:
+        rows.append([InlineKeyboardButton(f"{INFUSIONS[n].get('emoji', '🧪')} {n}",
+                                          callback_data=f"inf|pick|{inf_id(n)}")])
+    if paged and len(names) > INF_PAGE:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️", callback_data=f"inf|page|{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{(len(names) - 1) // INF_PAGE + 1}", callback_data="noop"))
+        if (page + 1) * INF_PAGE < len(names):
+            nav.append(InlineKeyboardButton("▶️", callback_data=f"inf|page|{page + 1}"))
+        rows.append(nav)
+    if not paged:
+        rows.append([InlineKeyboardButton("📋 Весь список", callback_data="inf|page|0")])
+    return InlineKeyboardMarkup(rows)
+
+INF_HINT = "Выберите настойку из списка или напишите название для поиска 👇"
+
+async def show_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    refresh_infusions()
+    ctx.user_data["mode"] = "inf_search"
+    if not INFUSIONS:
+        return await update.message.reply_text(
+            "⚙️ Системное\nКаталог настоек пока пуст." +
+            (f"\nОшибка в {INFUSIONS_FILE}: {_inf_error}" if _inf_error else ""))
+    await update.message.reply_text(f"⚙️ Системное\n{INF_HINT}",
+                                    reply_markup=inf_kb(list(INFUSIONS), 0))
+
+async def on_infusion_button(q, ctx, d: str):
+    refresh_infusions()
+    parts = d.split("|")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "page":
+        ctx.user_data["mode"] = "inf_search"
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        return await q.edit_message_text(f"⚙️ Системное\n{INF_HINT}",
+                                         reply_markup=inf_kb(list(INFUSIONS), page))
+    if action == "pick":
+        name = inf_by_id(parts[2]) if len(parts) > 2 else None
+        if not name:
+            return await q.edit_message_text(
+                "Этой настойки больше нет в каталоге.",
+                reply_markup=inf_kb(list(INFUSIONS), 0))
+        ctx.user_data["mode"] = "inf_vol"
+        ctx.user_data["inf_pending"] = name
+        return await q.edit_message_text(
+            f"{INFUSIONS[name].get('emoji', '🧪')} «{name}»\n"
+            "Какой объём настойки нужен? Напишите число, например: 3 (литры) или 500 мл",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("← К списку", callback_data="inf|page|0")]]))
+
+async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    """Текст в режимах inf_search / inf_vol. Вызывается только после проверки доступа."""
+    refresh_infusions()
+    mode = ctx.user_data.get("mode")
+    if mode == "inf_vol":
+        name = ctx.user_data.get("inf_pending")
+        if not name or name not in INFUSIONS:
+            ctx.user_data["mode"] = "inf_search"
+            return await update.message.reply_text(
+                "Выберите настойку из списка 👇", reply_markup=inf_kb(list(INFUSIONS), 0))
+        ml = parse_volume(text)
+        if not ml or ml <= 0:
+            return await update.message.reply_text("Не понял объём. Например: 3 или 500 мл")
+        await update.message.reply_text(inf_recipe_text(name, ml / 1000))
+        return await update.message.reply_text(
+            f"Можно ввести другой объём для «{name}» или выбрать другую настойку.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("← К списку", callback_data="inf|page|0")]]))
+    # поиск
+    found = inf_search(text)
+    if not found:
+        return await update.message.reply_text(
+            "Ничего не нашёл. Попробуйте другое слово или откройте весь список.",
+            reply_markup=inf_kb(list(INFUSIONS), 0))
+    await update.message.reply_text(
+        f"Найдено: {len(found)}. Выберите 👇" if len(found) > 1 else "Нашёл 👇",
+        reply_markup=inf_kb(found, paged=False))
 
 async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if section_open(uid):
-        return await show_section(update)
+        return await show_section(update, ctx)
     if not SECTION_PASS:
         return await update.message.reply_text("🔒 Раздел пока закрыт.")
     left = _lock_left(ctx, uid)
@@ -826,7 +1012,7 @@ async def check_section_password(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
         ctx.user_data.pop("mode", None)
         ctx.bot_data.setdefault("pw_fail", {}).pop(uid, None)
         await ctx.bot.send_message(uid, "🔓 Доступ открыт.")
-        return await show_section(update)
+        return await show_section(update, ctx)
     st = ctx.bot_data.setdefault("pw_fail", {}).setdefault(uid, {"n": 0, "until": 0})
     st["n"] += 1
     if st["n"] >= PW_MAX_TRIES:
@@ -854,14 +1040,23 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text("Ревизия склада. Выберите действие:",
                                                reply_markup=rev_menu_kb())
-    if text == BTN_NASTOYKI:
+    if text in (BTN_NASTOYKI, OLD_BTN_NASTOYKI):
         ctx.user_data.pop("mode", None)
+        if text == OLD_BTN_NASTOYKI:
+            await update.message.reply_text("Меню обновлено 👇", reply_markup=main_reply_kb())
         return await open_section(update, ctx)
 
     if ctx.user_data.get("mode") == "pw_section":
         return await check_section_password(update, ctx, text)
 
     mode = ctx.user_data.get("mode")
+
+    # ---------- раздел «Системное» ----------
+    if mode in ("inf_search", "inf_vol"):
+        if not section_open(update.effective_user.id):
+            ctx.user_data.pop("mode", None)
+            return await update.message.reply_text("🔒 Раздел закрыт. Нажмите «⚙️ Системное».")
+        return await on_infusion_text(update, ctx, text)
 
     # ---------- ввод позиции ревизии ----------
     if mode == "rev":

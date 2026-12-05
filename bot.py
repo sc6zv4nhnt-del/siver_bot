@@ -1,4 +1,4 @@
-import csv, difflib, io, json, os, re, uuid
+import csv, difflib, hmac, io, json, os, re, time, uuid
 from telegram.ext import ApplicationHandlerStop, TypeHandler
 from datetime import datetime
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -764,6 +764,79 @@ def chunk_lines(lines, limit=3500):
         chunks.append("\n".join(cur))
     return chunks
 
+# ---------- пароль на раздел «Пока не готово» ----------
+
+SECTION_PASS = os.environ.get("BOT_PASS", "")      # пароль задаётся только в переменных окружения
+SECTION_FILE = "section_access.json"               # кто уже ввёл пароль (Telegram ID)
+PW_MAX_TRIES = 5
+PW_LOCK_SEC = 600
+
+def _load_section_ids() -> set:
+    try:
+        with open(SECTION_FILE, encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+def _save_section_ids(ids: set):
+    tmp = SECTION_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(ids), f)
+    os.replace(tmp, SECTION_FILE)
+
+def section_open(uid: int) -> bool:
+    return uid in ADMIN_IDS or uid in _load_section_ids()
+
+def _lock_left(ctx, uid: int) -> int:
+    """Сколько секунд ещё действует блокировка ввода пароля."""
+    st = ctx.bot_data.setdefault("pw_fail", {}).get(uid)
+    return max(0, int(st["until"] - time.time())) if st else 0
+
+async def show_section(update: Update):
+    await update.message.reply_text("В аквапарке реально охуенно, реально охуенно\nНу реально правда охуенно\nВ аквапарке горки, джакузи, ванны и фонтан\nС детьми были там вчера")
+
+async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if section_open(uid):
+        return await show_section(update)
+    if not SECTION_PASS:
+        return await update.message.reply_text("🔒 Раздел пока закрыт.")
+    left = _lock_left(ctx, uid)
+    if left:
+        return await update.message.reply_text(
+            f"⏳ Слишком много неверных попыток. Попробуйте через {left // 60 + 1} мин.")
+    ctx.user_data["mode"] = "pw_section"
+    await update.message.reply_text("🔒 Раздел закрыт. Введите пароль:")
+
+async def check_section_password(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    uid = update.effective_user.id
+    try:                                           # пароль не должен оставаться в чате
+        await update.message.delete()
+    except Exception:
+        pass
+    left = _lock_left(ctx, uid)
+    if left:
+        ctx.user_data.pop("mode", None)
+        return await ctx.bot.send_message(
+            uid, f"⏳ Слишком много неверных попыток. Попробуйте через {left // 60 + 1} мин.")
+    if SECTION_PASS and hmac.compare_digest(text.encode(), SECTION_PASS.encode()):
+        ids = _load_section_ids()
+        ids.add(uid)
+        _save_section_ids(ids)
+        ctx.user_data.pop("mode", None)
+        ctx.bot_data.setdefault("pw_fail", {}).pop(uid, None)
+        await ctx.bot.send_message(uid, "🔓 Доступ открыт.")
+        return await show_section(update)
+    st = ctx.bot_data.setdefault("pw_fail", {}).setdefault(uid, {"n": 0, "until": 0})
+    st["n"] += 1
+    if st["n"] >= PW_MAX_TRIES:
+        st.update(n=0, until=time.time() + PW_LOCK_SEC)
+        ctx.user_data.pop("mode", None)
+        return await ctx.bot.send_message(
+            uid, f"⛔ Неверный пароль. Ввод заблокирован на {PW_LOCK_SEC // 60} мин.")
+    await ctx.bot.send_message(
+        uid, f"❌ Неверный пароль. Осталось попыток: {PW_MAX_TRIES - st['n']}.")
+
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_cocktails()
     text = (update.message.text or "").strip()
@@ -782,8 +855,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("Ревизия склада. Выберите действие:",
                                                reply_markup=rev_menu_kb())
     if text == BTN_NASTOYKI:
-            ctx.user_data.pop("mode", None)
-            return await update.message.reply_text("В аквапарке реально охуенно, реально охуенно\nНу реально правда охуенно\nВ аквапарке горки, джакузи, ванны и фонтан\nС детьми были там вчера",)
+        ctx.user_data.pop("mode", None)
+        return await open_section(update, ctx)
+
+    if ctx.user_data.get("mode") == "pw_section":
+        return await check_section_password(update, ctx, text)
 
     mode = ctx.user_data.get("mode")
 
@@ -1027,10 +1103,19 @@ async def products_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
              + f" ← {', '.join(v) or '—'}" for k, v in PRODUCTS.items()]
     await update.message.reply_text("\n".join(lines)[:4000])
 
+async def lockall_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/lockall — сбросить доступ к закрытому разделу у всех (например, после смены пароля)."""
+    if not _is_admin(update):
+        return
+    _save_section_ids(set())
+    await update.message.reply_text("🔒 Доступ к разделу сброшен у всех. Админы по-прежнему заходят без пароля.")
+
 def main():
     app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
     if not ADMIN_IDS:
         print("[доступ] ВНИМАНИЕ: ADMIN_IDS не задан, бот закрыт для всех")
+    if not SECTION_PASS:
+        print("[раздел] BOT_PASS не задан: «Пока не готово» закрыт для всех, кроме админов")
     app.add_handler(TypeHandler(Update, gatekeeper), group=-1)
     app.add_handler(CallbackQueryHandler(on_access, pattern=r"^acc\|"))
     app.add_handler(CommandHandler("users", users_cmd))
@@ -1038,6 +1123,7 @@ def main():
     app.add_handler(CommandHandler("alias", alias_cmd))
     app.add_handler(CommandHandler("merge", merge_cmd))
     app.add_handler(CommandHandler("products", products_cmd))
+    app.add_handler(CommandHandler("lockall", lockall_cmd))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", menu))
     app.add_handler(CommandHandler("rev", rev_cmd))

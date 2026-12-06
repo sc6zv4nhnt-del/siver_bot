@@ -409,6 +409,7 @@ def save_revisions(d):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=2)
     os.replace(tmp, REV_FILE)
+    schedule_backup()
 
 def session_items(sess):
     return sorted(sess.get("items", {}).values(), key=lambda i: i["name"].lower())
@@ -943,6 +944,7 @@ def _save_section_ids(ids: set):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(sorted(ids), f)
     os.replace(tmp, SECTION_FILE)
+    schedule_backup()
 
 def section_open(uid: int) -> bool:
     return uid in ADMIN_IDS or uid in _load_section_ids()
@@ -1259,6 +1261,7 @@ def save_hours(data: dict):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, HOURS_FILE)
+    schedule_backup()
 
 def set_hours(key: str, uid: int, date_iso: str, new: float, action: str, raw: str):
     """Записывает часы на дату. Сначала журнал (он не перезаписывается), потом основной файл."""
@@ -1273,31 +1276,131 @@ def set_hours(key: str, uid: int, date_iso: str, new: float, action: str, raw: s
         os.fsync(f.fileno())
     data.setdefault(key, {})[date_iso] = {"hours": new, "updated": ts}
     save_hours(data)
-    try:
-        asyncio.get_running_loop().create_task(_backup_hours(f"{key}: {date_iso} → {new} ч ({action})"))
-    except RuntimeError:
-        pass
     return old
 
 _APP = None
+_backup_task = None
+_last_pin = {}
 
-async def _backup_hours(note: str):
-    """Присылает админам файл журнала часов — копия остаётся в Telegram, даже если диск хостинга сбросится."""
-    if _APP is None or not ADMIN_IDS or not os.path.exists(HOURS_LOG):
+STATE_FILES = {            # что входит в резервную копию: имя в копии -> путь на диске
+    "revisions.json": lambda: REV_FILE,
+    "work_hours_log.jsonl": lambda: HOURS_LOG,
+    "work_hours.json": lambda: HOURS_FILE,
+    "access.json": lambda: ACCESS_FILE,
+    "section_access.json": lambda: SECTION_FILE,
+    "revisions_deleted.json": lambda: _data("revisions_deleted.json"),
+}
+
+def _read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+def _count_lines(text: str) -> int:
+    return sum(1 for ln in text.splitlines() if ln.strip())
+
+def build_bundle() -> dict:
+    files = {name: _read_text(path()) for name, path in STATE_FILES.items()}
+    files = {k: v for k, v in files.items() if v}
+    try:
+        sessions = len(json.loads(files.get("revisions.json", "{}")).get("sessions", {}))
+    except Exception:
+        sessions = 0
+    return {"version": 1, "saved": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+            "hours_lines": _count_lines(files.get("work_hours_log.jsonl", "")),
+            "sessions": sessions, "files": files}
+
+def apply_bundle(bundle: dict) -> str:
+    """Кладёт файлы из копии на диск (то, что было, откладывает в *.before-restore-…)."""
+    stamp = int(time.time())
+    for name, text in (bundle.get("files") or {}).items():
+        if name not in STATE_FILES:
+            continue
+        path = STATE_FILES[name]()
+        if os.path.exists(path):
+            os.replace(path, f"{path}.before-restore-{stamp}")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    return f"записей часов в журнале: {bundle.get('hours_lines', 0)}, ревизий: {bundle.get('sessions', 0)}"
+
+def schedule_backup():
+    """Через пару секунд после любой записи данных присылает админу копию и закрепляет её в чате."""
+    global _backup_task
+    if _APP is None or not ADMIN_IDS:
         return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _backup_task and not _backup_task.done():
+        return                                  # уже запланирована — возьмёт самые свежие данные
+    _backup_task = loop.create_task(_do_backup())
+
+async def _do_backup():
+    import io
+    await asyncio.sleep(3)
+    raw = json.dumps(build_bundle(), ensure_ascii=False).encode("utf-8")
     for admin in ADMIN_IDS:
         try:
-            with open(HOURS_LOG, "rb") as f:
-                await _APP.bot.send_document(admin, f, filename="work_hours_log.jsonl",
-                                             caption=f"💾 Копия часов: {note}", disable_notification=True)
+            msg = await _APP.bot.send_document(
+                admin, io.BytesIO(raw), filename="bot_state.json",
+                caption=f"💾 Копия данных бота · {datetime.now().strftime('%d.%m %H:%M')}", disable_notification=True)
+            await _APP.bot.pin_chat_message(admin, msg.message_id, disable_notification=True)
+            prev = _last_pin.get(admin)
+            if prev:
+                try:
+                    await _APP.bot.unpin_chat_message(admin, message_id=prev)
+                except Exception:
+                    pass
+            _last_pin[admin] = msg.message_id
         except Exception as e:
-            print(f"[часы] не удалось отправить копию админу {admin}: {e}")
+            print(f"[копия] не удалось отправить/закрепить у админа {admin}: {e}")
+
+async def restore_from_telegram(app) -> str:
+    """При запуске ищет закреплённую копию данных в чате с админом. Если в ней данных больше, чем на диске, — восстанавливает."""
+    local_lines = _count_lines(_read_text(HOURS_LOG))
+    try:
+        local_sessions = len(load_revisions().get("sessions", {}))
+    except Exception:
+        local_sessions = 0
+    for admin in ADMIN_IDS:
+        try:
+            chat = await app.bot.get_chat(admin)
+            pm = chat.pinned_message
+            if not (pm and pm.document and pm.document.file_name == "bot_state.json"):
+                continue
+            _last_pin[admin] = pm.message_id
+            tmp = _data("bot_state.incoming")
+            await (await pm.document.get_file()).download_to_drive(tmp)
+            bundle = json.loads(_read_text(tmp))
+            os.remove(tmp)
+            if bundle.get("hours_lines", 0) > local_lines or bundle.get("sessions", 0) > local_sessions:
+                return "♻️ Диск был пуст или старый — восстановил данные из копии в Telegram (" + \
+                       apply_bundle(bundle) + f", копия от {bundle.get('saved', '?')})."
+            return ""
+        except Exception as e:
+            print(f"[копия] не удалось прочитать закреплённую копию у админа {admin}: {e}")
+    return ""
 
 async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Админ присылает боту work_hours_log.jsonl (из копии в чате) — часы восстанавливаются из него."""
     if update.effective_user.id not in ADMIN_IDS or not update.message or not update.message.document:
         return
     doc = update.message.document
+    if doc.file_name == "bot_state.json":                      # полная копия (часы + ревизии + доступы)
+        tmpb = _data("bot_state.incoming")
+        await (await doc.get_file()).download_to_drive(tmpb)
+        try:
+            bundle = json.loads(_read_text(tmpb))
+            info = apply_bundle(bundle)
+        except Exception as e:
+            return await update.message.reply_text(f"Файл не похож на копию данных: {e}")
+        finally:
+            if os.path.exists(tmpb):
+                os.remove(tmpb)
+        return await update.message.reply_text(f"✅ Данные восстановлены ({info}). Перезапустите бота, чтобы всё подхватилось.")
     if doc.file_name != "work_hours_log.jsonl":
         return
     tmp = HOURS_LOG + ".incoming"
@@ -1321,6 +1424,7 @@ async def on_start_notice(app):
     """При каждом запуске говорит админам, что бот поднялся и сколько данных он видит."""
     global _APP
     _APP = app
+    restored = await restore_from_telegram(app)
     try:
         days = sum(len(v) for v in load_hours().values())
     except Exception:
@@ -1330,7 +1434,8 @@ async def on_start_notice(app):
     for admin in ADMIN_IDS:
         try:
             await app.bot.send_message(
-                admin, f"🟢 Бот запущен.\nДней с часами: {days} · ревизий: {revs}\nДанные хранятся: {where}")
+                admin, f"🟢 Бот запущен.\nДней с часами: {days} · ревизий: {revs}\nДанные хранятся: {where}"
+                       + (f"\n{restored}" if restored else ""))
         except Exception as e:
             print(f"[запуск] не удалось написать админу {admin}: {e}")
 
@@ -1559,7 +1664,7 @@ async def hours_backup_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for fn in (HOURS_FILE, HOURS_LOG):
         if os.path.exists(fn):
             with open(fn, "rb") as f:
-                await update.message.reply_document(f, filename=fn)
+                await update.message.reply_document(f, filename=os.path.basename(fn))
             sent = True
     if not sent:
         await update.message.reply_text("Часов пока нет.")
@@ -1715,6 +1820,7 @@ def save_allowed(ids: set):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(sorted(ids), f)
     os.replace(tmp, ACCESS_FILE)
+    schedule_backup()
 
 def is_allowed(uid: int) -> bool:
     return uid in ADMIN_IDS or uid in STATIC_ALLOWED or uid in load_allowed()

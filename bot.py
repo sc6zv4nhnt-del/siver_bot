@@ -1553,7 +1553,7 @@ async def on_hours_button(q, ctx, d: str):
     if action in ("pick", "menu"):
         ctx.user_data.pop("mode", None)
         ctx.user_data["wh_profile"] = key
-        return await _safe_edit(q, f"⏱ {name}. Выбери действие:", worker_kb(key))
+        return await _safe_edit(q, f"⏱ {name}, выбери действие:", worker_kb(key))
 
     if action == "in":
         ctx.user_data["wh_profile"] = key
@@ -1562,7 +1562,7 @@ async def on_hours_button(q, ctx, d: str):
         extra = (f"\nСейчас после полуночи, часы запишутся на {_fmt_date(eff.isoformat())}."
                  if now.hour < CUTOFF_HOUR else "")
         return await _safe_edit(
-            q, f"✍️ {name}, сколько часов вы отработали?\nНапиши число, например: 12 или 8,5\n"
+            q, f"✍️ {name}, сколько часов ты отработал?\nНапиши число, например: 12 или 8,5\n"
                f"Запишу на {_fmt_date(eff.isoformat())}.{extra}",
             InlineKeyboardMarkup([[InlineKeyboardButton("← Меню", callback_data=f"wh|menu|{key}")]]))
 

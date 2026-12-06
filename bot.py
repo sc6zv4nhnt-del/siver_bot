@@ -623,9 +623,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if sid and sid in data["sessions"]:
             sess = data["sessions"][sid]
             ctx.user_data["mode"] = "rev"
-            await q.edit_message_text(
-                session_text(sess, "Ревизия уже идёт — продолжаем её"),
-                reply_markup=rev_work_kb())
+            await show_long(q, session_text(sess, "Ревизия уже идёт — продолжаем её"), rev_work_kb())
             await q.message.reply_text("Начинай вводить позиции.\nНапример: лаб 50 11,3")
             return
         sid = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -690,9 +688,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             save_revisions(data)
 
         ctx.user_data["mode"] = "rev"
-        await q.edit_message_text(
-            session_text(sess, "Ревизия открыта для дописывания"),
-            reply_markup=rev_work_kb())
+        await show_long(q, session_text(sess, "Ревизия открыта для дописывания"), rev_work_kb())
         await q.message.reply_text(
             "Можно дописывать позиции.\nНапример: лаб 50 11,3")
 
@@ -703,9 +699,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("Активной ревизии нет.",
                                       reply_markup=rev_menu_kb())
             return
-        await q.message.reply_text(
-            session_text(data["sessions"][sid], "Текущая ревизия"),
-            reply_markup=rev_work_kb())
+        await show_long(q, session_text(data["sessions"][sid], "Текущая ревизия"), rev_work_kb(), edit=False)
 
     elif d == "rev|undo":
         data = load_revisions()
@@ -755,7 +749,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await q.edit_message_text("Такой ревизии уже нет.", reply_markup=rev_list_kb(data, True))
         if action == "delask":
             return await q.edit_message_text(
-                session_text(sess, "Удалить эту ревизию?") +
+                f"🗑 Удалить ревизию от {sess.get('started_at', '—')}?\n"
+                f"Позиций: {len(session_items(sess))} · всего {ru(session_total(sess))} л" +
                 ("\n\n⚠️ Это текущая открытая ревизия." if sid == data.get("active") else ""),
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("✅ Да, удалить", callback_data=f"rev|delyes|{sid}")],
@@ -795,8 +790,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         data["active"] = None
         save_revisions(data)
         ctx.user_data.pop("mode", None)
-        await q.edit_message_text(
-            session_text(sess, "Ревизия завершена"), reply_markup=None)
+        await show_long(q, session_text(sess, "Ревизия завершена"), None)
         await send_report(ctx, sess, sid)
 
 # ---------- уточнение похожих позиций («вишня» — настойка или с/м?) ----------
@@ -924,6 +918,20 @@ def chunk_lines(lines, limit=3500):
     if cur:
         chunks.append("\n".join(cur))
     return chunks
+
+async def show_long(q, text: str, kb=None, edit: bool = True):
+    """Показывает длинный текст (ревизия на 175 позиций не влезает в одно сообщение Telegram, лимит 4096 знаков):
+    режет на части, кнопки — под последней."""
+    parts = chunk_lines(text.split("\n"), 3500) if len(text) > 3900 else [text]
+    for i, part in enumerate(parts):
+        markup = kb if i == len(parts) - 1 else None
+        if i == 0 and edit:
+            try:
+                await q.edit_message_text(part, reply_markup=markup)
+                continue
+            except Exception:
+                pass
+        await q.message.reply_text(part, reply_markup=markup)
 
 # ---------- пароль на раздел «Пока не готово» ----------
 
@@ -1426,6 +1434,34 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
+BOT_VERSION = "2026-12-06-d"
+_last_err = {"t": 0.0}
+
+async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Любая ошибка в боте: пишем в лог и присылаем админам, чтобы не гадать по молчаливому «не работает»."""
+    import traceback
+    err = ctx.error
+    tb = "".join(traceback.format_exception(None, err, err.__traceback__))
+    print(tb)
+    if time.time() - _last_err["t"] < 15:          # не заваливаем чат одинаковыми ошибками
+        return
+    _last_err["t"] = time.time()
+    where = ""
+    if isinstance(update, Update):
+        cb = update.callback_query.data if update.callback_query else None
+        txt = update.effective_message.text if update.effective_message and update.effective_message.text else None
+        where = f"\nДействие: {cb or txt or '—'}"
+    for admin in ADMIN_IDS:
+        try:
+            await ctx.bot.send_message(admin, f"⚠️ Ошибка бота (версия {BOT_VERSION}):{where}\n\n{tb[-1500:]}")
+        except Exception:
+            pass
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text("⚠️ Не получилось. Ошибку передал администратору.")
+        except Exception:
+            pass
+
 async def on_start_notice(app):
     """При каждом запуске говорит админам, что бот поднялся и сколько данных он видит."""
     global _APP
@@ -1440,7 +1476,7 @@ async def on_start_notice(app):
     for admin in ADMIN_IDS:
         try:
             await app.bot.send_message(
-                admin, f"🟢 Бот запущен.\nДней с часами: {days} · ревизий: {revs}\nДанные хранятся: {where}"
+                admin, f"🟢 Бот запущен (версия {BOT_VERSION}).\nДней с часами: {days} · ревизий: {revs}\nДанные хранятся: {where}"
                        + (f"\n{restored}" if restored else ""))
         except Exception as e:
             print(f"[запуск] не удалось написать админу {admin}: {e}")
@@ -2031,6 +2067,7 @@ def main():
     app.add_handler(CommandHandler("lockall", lockall_cmd))
     app.add_handler(CommandHandler("hours_backup", hours_backup_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL, restore_doc))
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", menu))
     app.add_handler(CommandHandler("rev", rev_cmd))

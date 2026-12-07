@@ -1,4 +1,5 @@
 import asyncio, calendar, csv, difflib, hashlib, hmac, io, json, os, re, time, uuid
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import ApplicationHandlerStop, TypeHandler
 from datetime import datetime, timedelta, timezone
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -1198,7 +1199,7 @@ except Exception:
 
 WORKERS = {
     "mikhail": {"name": "Михаил", "id": 673200483},
-    "timofey": {"name": "Тимофей", "id": 333805129},      # админ
+    "tim": {"name": "Тим", "id": 333805129},      # админ
 }
 ACTIVITY_FILE = _data("activity_log.jsonl")
 HOURS_FILE = _data("work_hours.json")
@@ -1434,13 +1435,17 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
-BOT_VERSION = "2026-12-06-f"
+BOT_VERSION = "2026-12-07-g"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     """Любая ошибка в боте: пишем в лог и присылаем админам, чтобы не гадать по молчаливому «не работает»."""
     import traceback
     err = ctx.error
+    if isinstance(err, (NetworkError, TimedOut)):
+        # Обрыв связи с Telegram (бывает у хостингов): библиотека сама переподключается, админов не дёргаем.
+        print(f"[сеть] временная ошибка связи с Telegram: {err.__class__.__name__}: {err}")
+        return
     tb = "".join(traceback.format_exception(None, err, err.__traceback__))
     print(tb)
     if time.time() - _last_err["t"] < 15:          # не заваливаем чат одинаковыми ошибками

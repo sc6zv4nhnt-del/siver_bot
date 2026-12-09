@@ -298,6 +298,16 @@ def resolve_all(name: str):
 
 _resolve_cache = {}
 
+@functools.lru_cache(maxsize=None)
+def _ordered(name: str) -> tuple:
+    """Слова в том порядке, как написаны: 'Гавана 7лет' -> ('гавана', '7', 'лет'). Нужно, чтобы понять «ключевое слово, а дальше лишнее»."""
+    s = re.sub(r"[^0-9a-zа-я]+", " ", name.lower().replace("ё", "е"))
+    s = re.sub(r"(?<=\d)(?=[a-zа-я])|(?<=[a-zа-я])(?=\d)", " ", s)      # 7лет -> 7 лет, лаб40 -> лаб 40
+    toks = [_norm_token(t) for t in s.split()]
+    core = [t for t in toks if t not in NOISE_WORDS and t not in PREPOSITIONS]
+    toks = core or toks
+    return tuple(t if t.isdigit() else _stem(t) for t in toks)
+
 def _resolve_all_uncached(name: str):
     c = canon(name)
     scores = {}
@@ -306,6 +316,20 @@ def _resolve_all_uncached(name: str):
             sc = match_score(c, canon(variant))
             if sc is not None and sc > scores.get(canonical, 0):
                 scores[canonical] = sc
+    if not scores or max(scores.values()) < 0.99:
+        # Ничего уверенного не нашли: может, в начале стоит известное написание, а дальше лишние слова?
+        # «апероль бутылка», «лаб 40 стекло», «гавана 7лет 0,7л» — ключевое слово спереди, остальное не важно.
+        q = _ordered(name)
+        for canonical, aliases in PRODUCTS.items():
+            for variant in [canonical] + aliases:
+                v = _ordered(variant)
+                if not v or len(q) <= len(v) or q[:len(v)] != v:
+                    continue
+                if len(v) == 1 and not v[0].isdigit() and len(v[0]) < 4:
+                    continue                      # короткое одиночное слово («ром») слишком расплывчато
+                sc = 0.90 + 0.05 * len(v) / len(q)
+                if sc > scores.get(canonical, 0):
+                    scores[canonical] = sc
     if not scores:
         return 0.0, []
     best = max(scores.values())
@@ -1492,7 +1516,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
-BOT_VERSION = "2026-12-09-i"
+BOT_VERSION = "2026-12-09-j"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):

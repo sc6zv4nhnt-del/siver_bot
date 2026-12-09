@@ -916,7 +916,75 @@ def volume_factor(canonical: str, typed: str) -> float:
     best_o = max((match_score(c, canon(v)) or 0.0 for v in [canonical] + PRODUCTS.get(canonical, []) if v not in fs), default=0.0)
     return factor if best_f > best_o else 1.0
 
-def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None) -> dict:
+def match_cocktail(name: str):
+    """Название коктейля из cocktails.json, если введённое слово — это он («Ямал», «р. Лена», «ямал премикс»).
+    Если то же слово точнее подходит к продукту — продукт важнее."""
+    refresh_cocktails()
+    if not COCKTAILS:
+        return None
+    cleaned = re.sub(r"(?<![а-яё])(премикс[а-яё]*|коктейл[а-яё]*)(?![а-яё])", " ", name.lower())
+    if not cleaned.strip():
+        return None
+    q, qo = canon(cleaned), _ordered(cleaned)
+    best_sc, best = 0.0, None
+    for cname, c in COCKTAILS.items():
+        stripped = re.sub(r"^р\.?\s*", "", cname.lower())
+        variants = {cname, stripped, "река " + stripped, *(c.get("aliases") or [])}
+        for v in variants:
+            sc = match_score(q, canon(v)) or 0.0
+            if sc < 0.9:                                      # ключевое слово спереди, дальше лишнее
+                vo = _ordered(v)
+                if vo and len(qo) > len(vo) and qo[:len(vo)] == vo:
+                    sc = 0.9
+            if sc > best_sc:
+                best_sc, best = sc, cname
+    if best_sc < 0.9:
+        return None
+    return best if best_sc >= resolve_all(name)[0] else None
+
+def apply_premix(sess, cname: str, vol_l: float, uid: int, who: str, batch, raw: str, assumed_ml: bool) -> dict:
+    """«Ямал 0,8» → каждый ингредиент премикса записывается в ревизию отдельным продуктом."""
+    c = COCKTAILS[cname]
+    ings = c.get("ingredients") or []
+    if not ings:
+        return {"ok": False, "err": "empty", "msg": f"❌ {raw} — у «{cname}» в cocktails.json нет состава премикса"}
+    base = c.get("base_ml") or sum(i["amount"] for i in ings if (i.get("unit") or "мл") == "мл")
+    k = (vol_l * 1000) / base if base else 0
+    batch = batch or uuid.uuid4().hex[:8]
+    via = f"{cname} {ru(vol_l)} л"
+    lines, total = [f"{c.get('emoji', '🍹')} {cname} — {ru(vol_l)} л премикса, записано по ингредиентам:"], 0.0
+    for i in ings:
+        unit = (i.get("unit") or "мл").lower()
+        amt = i["amount"] * k
+        if unit == "мл":
+            liters = amt / 1000
+        elif unit == "л":
+            liters = amt
+        else:
+            lines.append(f"⚠️ {i['name']}: {fmt_amount(amt, unit)} — единица «{unit}», в ревизию не записано")
+            continue
+        if liters < 0.00005:
+            continue
+        line = f"{i['name']} {liters:.4f} л"
+        # к продукту привязываем только при точном совпадении названия: «Кордиал Манго-Дыня» не должен
+        # превращаться в «Кордиал ежевика-манго»
+        best, tied = resolve_all(i["name"])
+        if best >= 1.0 and len(tied) == 1:
+            force, note = tied[0], ""
+        elif best >= 1.0 and len(tied) > 1:
+            force, note = i["name"], " ⚠️ подходит к нескольким позициям, записал как есть"
+        else:
+            force, note = i["name"], " ⚠️ нет в словаре продуктов"
+        r = apply_item(sess, line, uid, who, batch, force=force, via=via, nested=True)
+        if r["ok"]:
+            total += r["vol"]
+            lines.append("• " + r["msg"].split(" ", 1)[1] + note)
+        else:
+            lines.append("• " + r["msg"])
+    return {"ok": True, "msg": "\n".join(lines), "vol": total, "it": None, "assumed_ml": assumed_ml,
+            "premix": True, "batch": batch}
+
+def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None, via=None, nested=False) -> dict:
     """Записывает одну строку в ревизию (в памяти, без сохранения на диск)."""
     raw = line
     clean = LIST_MARK_RE.sub("", line).strip()
@@ -928,6 +996,10 @@ def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None) -> d
         return {"ok": False, "err": "zero", "msg": f"❌ {raw} — объём должен быть больше нуля"}
     items = sess.setdefault("items", {})
     typed = name
+    if not force and not nested:                # «Ямал 0,8» — это премикс: раскладываем на продукты
+        cname = match_cocktail(name)
+        if cname:
+            return apply_premix(sess, cname, vol, uid, who, batch, raw, assumed_ml)
     if force:                                   # человек уже выбрал вариант кнопкой
         canonical = force
     else:
@@ -943,7 +1015,12 @@ def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None) -> d
         if fac != 1.0:
             conv = f" (из {ru(vol)} л, ×{fac:g})" if fac > 1 or abs(1 / fac - round(1 / fac)) > 1e-9 else f" (из {ru(vol)} л, ÷{1 / fac:g})"
             vol = round(vol * fac, 6)
-    key = find_existing(items, name)
+    if canonical:
+        # Позиция словаря: сливаем только с записью ТОГО ЖЕ названия (иначе «Хопперс» склеится с «Хопперс мандарин»)
+        cn = canon(name)
+        key = next((k for k, it_ in items.items() if canon(it_["name"]) == cn), None)
+    else:
+        key = find_existing(items, name)
     if key is not None:
         it = items[key]
         it["volume_l"] = it["volume_l"] + vol
@@ -968,7 +1045,7 @@ def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None) -> d
         it["by"].append(who)
     entry = {
         "t": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
-        "uid": uid, "who": who, "raw": raw, "key": key, "vol": vol,
+        "uid": uid, "who": who, "raw": (f"{via} → {typed}" if via else raw), "key": key, "vol": vol,
     }
     if batch:
         entry["batch"] = batch
@@ -1516,7 +1593,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
-BOT_VERSION = "2026-12-09-j"
+BOT_VERSION = "2026-12-09-k"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1922,6 +1999,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     "Например: лаб 50 11,3\n"
                     "Можно сразу списком: каждая позиция с новой строки.")
             save_revisions(data)
+            if r.get("premix"):
+                text_out = r["msg"] + f"\n\nВсего в ревизии: {ru(session_total(sess))} л"
+                if r["assumed_ml"]:
+                    text_out += "\n⚠️ Число без единиц и ≥ 100 — принял как мл. Если это были литры, нажми «Отменить» и напиши «… 0,8 л»."
+                kbp = InlineKeyboardMarkup(list(rev_work_kb().inline_keyboard)
+                                           + [[InlineKeyboardButton("↩️ Отменить этот премикс", callback_data=f"rev|undob|{r['batch']}")]])
+                chunks = chunk_lines(text_out.split("\n"))
+                for i, ch in enumerate(chunks):
+                    await update.message.reply_text(ch, reply_markup=kbp if i == len(chunks) - 1 else None)
+                return
             added, it = r["msg"], r["it"]
             if r["assumed_ml"]:
                 added += ("\n⚠️ Число без единиц и ≥ 100 — принял как мл. "

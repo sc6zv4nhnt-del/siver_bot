@@ -278,6 +278,11 @@ def article_of(name: str) -> str:
 def _plain(text: str) -> str:
     return " ".join(re.sub(r"[^0-9a-zа-я]+", " ", text.lower().replace("ё", "е")).split())
 
+def _plain_core(text: str) -> str:
+    """То же, но без слов «настойка», «водка», «ликёр»: «клюква настойка» и «клюква» для бота одно и то же."""
+    toks = _plain(text).split()
+    return " ".join([t for t in toks if t not in NOISE_WORDS] or toks)
+
 def _noise_roots(text: str) -> set:
     """Какие «шумовые» слова (настойка, водка, ликёр…) написал человек: по корню слова."""
     s = re.sub(r"[^0-9a-zа-я]+", " ", text.lower().replace("ё", "е"))
@@ -337,13 +342,16 @@ def _resolve_all_uncached(name: str):
     if len(tied) > 1:
         nz = _noise_roots(name)
         if nz:
+            # человек написал «настойка…»: сначала позиции, где это слово есть в названии, потом — где оно есть среди написаний
             pref = [k for k in tied if _noise_roots(k) & nz]
+            if not pref:
+                pref = [k for k in tied if any(_noise_roots(v) & nz for v in PRODUCTS[k])]
             if pref:
                 tied = pref
     if len(tied) > 1:
         # совпало только из-за общего корня («чил» и «чили»)? Тогда берём те позиции, где написание совпадает буква в букву.
-        typed_plain = _plain(name)
-        exact = [k for k in tied if typed_plain in {_plain(v) for v in [k] + PRODUCTS[k]}]
+        typed_plain = _plain_core(name)
+        exact = [k for k in tied if typed_plain in {_plain_core(v) for v in [k] + PRODUCTS[k]}]
         if 0 < len(exact) < len(tied):
             tied = exact
     return best, tied
@@ -1593,7 +1601,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
-BOT_VERSION = "2026-12-09-k"
+BOT_VERSION = "2026-12-14-m"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):

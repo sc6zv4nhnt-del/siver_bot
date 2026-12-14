@@ -1364,9 +1364,86 @@ def inf_kb(names, page=0, paged=True):
         if (page + 1) * INF_PAGE < len(names):
             nav.append(InlineKeyboardButton("▶️", callback_data=f"inf|page|{page + 1}"))
         rows.append(nav)
+    if paged:
+        rows.insert(0, [InlineKeyboardButton(BTN_ORDER_TEXT, callback_data="inf|order")])
     if not paged:
         rows.append([InlineKeyboardButton("📋 Весь список", callback_data="inf|page|0")])
     return InlineKeyboardMarkup(rows)
+
+# ---------- калькулятор заказов (подраздел «Системного») ----------
+
+BTN_ORDER_TEXT = "🧾 Калькулятор заказов"
+ORDER_HINT = ("🧾 Калькулятор заказов\n\n"
+              "Пришли заявку: каждая настойка с новой строки, в конце количество в литрах.\n\n"
+              "Малина на джине 6\nлимончелло 5\nвишня 3")
+# один и тот же продукт, по-разному названный в рецептах
+ORDER_SAME = {"сахар песок": "Сахар", "сахарный песок": "Сахар",
+              "корица палки": "Корица палка", "манго сушёный": "Сушёный манго"}
+
+def _order_words(name: str) -> set:
+    """«Вишневая» и «вишня», «Клюквенная» и «клюква» — одно и то же."""
+    return {re.sub(r"(енн|ов|ев)$", "", w) if len(w) >= 6 else w for w in canon(name)[2]}
+
+def order_match(name: str) -> list:
+    """Настойки, подходящие под строку заявки. Одна — нашли, несколько — надо уточнить."""
+    q = _order_words(name)
+    if not q:
+        return []
+    cat = {n: _order_words(n) for n in INFUSIONS}
+    exact = [n for n, w in cat.items() if w == q]
+    if exact:
+        return exact
+    def same(a, b):
+        return a == b or (min(len(a), len(b)) >= 4 and difflib.SequenceMatcher(None, a, b).ratio() >= SIMILARITY)
+    fuzzy = [n for n, w in cat.items() if len(w) == len(q) and all(any(same(a, b) for b in w) for a in q)]
+    if fuzzy:
+        return fuzzy
+    return [n for n, w in cat.items() if all(any(same(a, b) for b in w) for a in q)]
+
+def order_text(text: str) -> str:
+    accepted, problems, notes, totals = {}, [], [], {}
+    for line in text.splitlines():
+        clean = LIST_MARK_RE.sub("", line).strip().rstrip(" .,;")
+        if not clean:
+            continue
+        parsed = parse_item(clean)
+        if not parsed or parsed[1] <= 0:
+            problems.append(f"• {line.strip()} — не понял (нужны название и литры)")
+            continue
+        found = order_match(parsed[0])
+        if len(found) != 1:
+            why = "уточни: " + " или ".join(found) if found else "нет такой настойки в каталоге"
+            problems.append(f"• {line.strip()} — {why}")
+        elif not INFUSIONS[found[0]].get("ingredients"):
+            problems.append(f"• {line.strip()} — у «{found[0]}» не заполнен состав")
+        else:
+            accepted[found[0]] = accepted.get(found[0], 0) + parsed[1]
+
+    for name, liters in accepted.items():
+        c = INFUSIONS[name]
+        k = liters / float(c.get("base_l") or 1)
+        for i in c["ingredients"]:
+            ing = re.sub(r"\s*\(на [^)]*\)", "", i["name"]).strip()
+            ing = ORDER_SAME.get(ing.lower(), ing)
+            unit, amount = i.get("unit", "").strip().lower(), float(i["amount"]) * k
+            if unit in ("мл", "г"):
+                unit, amount = {"мл": "л", "г": "кг"}[unit], amount / 1000
+            totals[(ing, unit)] = totals.get((ing, unit), 0) + amount
+        if c.get("note"):
+            notes.append(f"{name}: {c['note']}")
+
+    out = []
+    if problems:
+        out += ["⚠️ НЕ ПОСЧИТАНО (пришли эти строки отдельно):"] + problems + [""]
+    if not accepted:
+        return "\n".join(out + ["Считать нечего."])
+    out += ["🧾 Заявка:"] + [f"• {n} — {ru(v)} л" for n, v in accepted.items()]
+    out += [f"Всего: {ru(sum(accepted.values()))} л", "", "🛒 Ингредиенты:"]
+    order = sorted(totals.items(), key=lambda x: (x[0][1] != "л", -x[1]))
+    out += [f"• {ing} — {fmt_inf_amount(a, unit)}" for (ing, unit), a in order]
+    if notes:
+        out += [""] + notes
+    return "\n".join(out)
 
 INF_HINT = "Выбери настойку из списка или напиши название для поиска 👇"
 
@@ -1384,6 +1461,10 @@ async def on_infusion_button(q, ctx, d: str):
     refresh_infusions()
     parts = d.split("|")
     action = parts[1] if len(parts) > 1 else ""
+    if action == "order":
+        ctx.user_data["mode"] = "inf_order"
+        return await q.edit_message_text(ORDER_HINT, reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("← К списку", callback_data="inf|page|0")]]))
     if action == "page":
         ctx.user_data["mode"] = "inf_search"
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -1407,6 +1488,12 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
     """Текст в режимах inf_search / inf_vol. Вызывается только после проверки доступа."""
     refresh_infusions()
     mode = ctx.user_data.get("mode")
+    if mode == "inf_order":
+        chunks = chunk_lines(order_text(text).split("\n"))
+        back = InlineKeyboardMarkup([[InlineKeyboardButton("← К списку", callback_data="inf|page|0")]])
+        for i, ch in enumerate(chunks):
+            await update.message.reply_text(ch, reply_markup=back if i == len(chunks) - 1 else None)
+        return
     if mode == "inf_vol":
         name = ctx.user_data.get("inf_pending")
         if not name or name not in INFUSIONS:
@@ -1722,7 +1809,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
-BOT_VERSION = "2026-12-14-o"
+BOT_VERSION = "2026-12-14-p"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2095,7 +2182,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await hours_text(update, ctx, text)
 
     # ---------- раздел «Системное» ----------
-    if mode in ("inf_search", "inf_vol"):
+    if mode in ("inf_search", "inf_vol", "inf_order"):
         if not section_open(update.effective_user.id):
             ctx.user_data.pop("mode", None)
             return await update.message.reply_text("🔒 Раздел закрыт. Нажми «⚙️ Системное».")
@@ -2240,7 +2327,8 @@ BTN_PREFIXES = [
     ("card|", "🍸 Открыл коктейль"), ("list|", "🍸 Список коктейлей"), ("acc|", "🔔 Решение по доступу"),
 ]
 MODE_NAMES = {"rev": "✍️ Ввод в ревизию", "wh_in": "⏱ Ввод часов", "wh_edit": "⏱ Правка часов", "wh_edit_val": "⏱ Правка часов",
-              "calc": "🧮 Расчёт", "inf_search": "🔎 Поиск настойки", "inf_vol": "🧪 Объём настойки"}
+              "calc": "🧮 Расчёт", "inf_search": "🔎 Поиск настойки", "inf_vol": "🧪 Объём настойки",
+              "inf_order": "🧾 Заявка на настойки"}
 _act_writes = {"n": 0}
 
 def log_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

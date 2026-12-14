@@ -56,7 +56,7 @@
     "base_l": 1,
     "ingredients": [
       {
-        "name": "Водка Тундра",
+        "name": "Водка Lab40",
         "amount": 0.833,
         "unit": "л"
       },
@@ -77,7 +77,7 @@
     "base_l": 1,
     "ingredients": [
       {
-        "name": "Водка Тундра",
+        "name": "Водка Lab40",
         "amount": 0.833,
         "unit": "л"
       },
@@ -98,7 +98,7 @@
     "base_l": 1,
     "ingredients": [
       {
-        "name": "Водка Тундра",
+        "name": "Водка Lab40",
         "amount": 0.833,
         "unit": "л"
       },
@@ -124,7 +124,7 @@
     "base_l": 1,
     "ingredients": [
       {
-        "name": "Водка Тундра",
+        "name": "Водка Lab40",
         "amount": 0.833,
         "unit": "л"
       },
@@ -145,7 +145,7 @@
     "base_l": 1,
     "ingredients": [
       {
-        "name": "Водка Тундра (на клубнику)",
+        "name": "Водка Lab40 (на клубнику)",
         "amount": 0.694,
         "unit": "л"
       },
@@ -160,7 +160,7 @@
         "unit": "кг"
       },
       {
-        "name": "Водка Тундра (на базилик)",
+        "name": "Водка Lab40 (на базилик)",
         "amount": 0.095,
         "unit": "л"
       },
@@ -176,7 +176,7 @@
     "base_l": 1,
     "ingredients": [
       {
-        "name": "Водка Тундра",
+        "name": "Водка Lab40",
         "amount": 0.833,
         "unit": "л"
       },
@@ -311,7 +311,7 @@
     "base_l": 1,
     "ingredients": [
       {
-        "name": "Водка Тундра",
+        "name": "Водка Lab40",
         "amount": 1.0,
         "unit": "л"
       },
@@ -337,7 +337,7 @@
     "base_l": 1,
     "ingredients": [
       {
-        "name": "Водка Тундра",
+        "name": "Водка Lab40",
         "amount": 0.714,
         "unit": "л"
       },

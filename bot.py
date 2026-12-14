@@ -640,7 +640,6 @@ BTN_CALC = "🧮 Калькулятор премиксов"
 BTN_REV = "💀 Ревизия"
 BTN_HOURS = "⏱ Учёт рабочих часов"
 BTN_NASTOYKI = "⚙️ Системное"
-OLD_BTN_NASTOYKI = "Пока не готово"   # у кого осталась старая клавиатура
 
 def main_reply_kb():
     return ReplyKeyboardMarkup(
@@ -1219,7 +1218,7 @@ async def show_long(q, text: str, kb=None, edit: bool = True):
                 pass
         await q.message.reply_text(part, reply_markup=markup)
 
-# ---------- пароль на раздел «Пока не готово» ----------
+# ---------- пароль на раздел «Системное» ----------
 
 SECTION_PASS = os.environ.get("BOT_PASS", "")      # пароль задаётся только в переменных окружения
 SECTION_FILE = _data("section_access.json")               # кто уже ввёл пароль (Telegram ID)
@@ -1809,7 +1808,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
-BOT_VERSION = "2026-12-14-p"
+BOT_VERSION = "2026-12-14-q"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2166,10 +2165,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("mode", None)
         return await hours_open(update, ctx)
 
-    if text in (BTN_NASTOYKI, OLD_BTN_NASTOYKI):
+    if text == BTN_NASTOYKI:
         ctx.user_data.pop("mode", None)
-        if text == OLD_BTN_NASTOYKI:
-            await update.message.reply_text("Меню обновлено 👇", reply_markup=main_reply_kb())
         return await open_section(update, ctx)
 
     if ctx.user_data.get("mode") == "pw_section":
@@ -2560,7 +2557,7 @@ def main():
     if not ADMIN_IDS:
         print("[доступ] ВНИМАНИЕ: ADMIN_IDS не задан, бот закрыт для всех")
     if not SECTION_PASS:
-        print("[раздел] BOT_PASS не задан: «Пока не готово» закрыт для всех, кроме админов")
+        print("[раздел] BOT_PASS не задан: «Системное» закрыт для всех, кроме админов")
     app.add_handler(TypeHandler(Update, gatekeeper), group=-1)
     app.add_handler(CallbackQueryHandler(on_access, pattern=r"^acc\|"))
     app.add_handler(CommandHandler("users", users_cmd))

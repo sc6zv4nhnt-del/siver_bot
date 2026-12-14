@@ -91,28 +91,41 @@ def parse_volume(text: str):
 
 BIG_VOLUME_L = 100   # без единиц измерения число >= 100 читаем как мл
 
-ITEM_RE = re.compile(r"^(.*?)\s*(\d*\.\d+|\d+)\s*(мл|ml|л|l|литр\w*)?$", re.IGNORECASE)
+_TERM = r"(?:\d*\.\d+|\d+)\s*(?:мл|ml|л|l|литр\w*)?"
+# название, потом (необязательный минус) и объём: одно число или сумма «0.5 + 4 + 3.4».
+# Минус считается минусом только если он приклеен к числу и стоит после пробела: «джин -0,5», «джин минус 0,5».
+# «Вишня - 2» (тире с пробелами) — по-прежнему просто разделитель.
+ITEM_RE = re.compile(
+    rf"^(?P<name>.*?)\s*(?P<neg>(?<=\s)[-−](?=\.?\d)|(?<=\s)минус\s*(?=\.?\d))?(?P<expr>{_TERM}(?:\s*\+\s*{_TERM})*)$",
+    re.IGNORECASE)
+_TERM_RE = re.compile(r"(\d*\.\d+|\d+)\s*(мл|ml|л|l|литр\w*)?", re.IGNORECASE)
 
 def parse_item(text: str):
-    """'лаб 50 11,3' -> ('лаб 50', 11.3). Объём указывай в литрах! Последнее должно стоять число."""
+    """'лаб 50 11,3' -> ('лаб 50', 11.3, False). Объём в литрах. Последним должно стоять число.
+    Сумма: 'джин 0,5+4+3,4' -> 7.9 л. Вычитание: 'джин -0,5' -> объём отрицательный (отнять)."""
     t = re.sub(r"(?<=\d);(?=\d)", ".", text)      # «0;4» -> «0.4»
     t = t.replace(",", ".").strip()
     m = ITEM_RE.match(t)
     if not m:
         return None
-    name = m.group(1).strip(" -–—\t.")
-    try:
-        vol = float(m.group(2))
-    except ValueError:
-        return None
-    unit = (m.group(3) or "").lower()
-    assumed_ml = False
-    if unit in ("мл", "ml"):
-        vol = vol / 1000
-    elif not unit and vol >= BIG_VOLUME_L:
-        # «водка лаб 400» — почти наверняка миллилитры, а не 400 литров
-        vol = vol / 1000
-        assumed_ml = True
+    name = m.group("name").strip(" -–—\t.")
+    vol, assumed_ml = 0.0, False
+    for num, unit in _TERM_RE.findall(m.group("expr")):
+        try:
+            v = float(num)
+        except ValueError:
+            return None
+        unit = (unit or "").lower()
+        if unit in ("мл", "ml"):
+            v = v / 1000
+        elif not unit and v >= BIG_VOLUME_L:
+            # «водка лаб 400» — почти наверняка миллилитры, а не 400 литров
+            v = v / 1000
+            assumed_ml = True
+        vol += v
+    vol = round(vol, 6)
+    if m.group("neg"):
+        vol = -vol
     if not name or not re.search(r"[^\W\d_]", name):
         return None
     return name, vol, assumed_ml
@@ -217,16 +230,17 @@ def find_existing(items, name: str):
 
 PRODUCTS_FILE = "products.json"
 PRODUCTS = {}
+PREFIXES = {}       # {"Сок в ассортименте": ["сок", "соки"]} — запись, начинающаяся или заканчивающаяся этим словом
 FACTORS = {}        # {"Сахар": {"сахарный сироп": 0.5}} — как пересчитывать объём при вводе под этим написанием
 ARTICLES = {}      # {"Каноническое название": "артикул"}
 _products_mtime = 0.0
 
 def refresh_products():
-    global PRODUCTS, ARTICLES, FACTORS, _products_mtime
+    global PRODUCTS, ARTICLES, FACTORS, PREFIXES, _products_mtime
     try:
         mtime = os.path.getmtime(PRODUCTS_FILE)
     except OSError:
-        PRODUCTS, ARTICLES, FACTORS = {}, {}, {}
+        PRODUCTS, ARTICLES, FACTORS, PREFIXES = {}, {}, {}, {}
         return
     if mtime == _products_mtime:
         return
@@ -235,12 +249,14 @@ def refresh_products():
         with open(PRODUCTS_FILE, encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            PRODUCTS, ARTICLES, FACTORS = {}, {}, {}
+            PRODUCTS, ARTICLES, FACTORS, PREFIXES = {}, {}, {}, {}
             for k, v in data.items():
                 if isinstance(v, dict):        # новый формат: {"article": "...", "aliases": [...], "factors": {...}}
                     PRODUCTS[k] = [str(a) for a in (v.get("aliases") or [])]
                     if v.get("factors"):
                         FACTORS[k] = {str(a): float(x) for a, x in v["factors"].items()}
+                    if v.get("prefixes"):
+                        PREFIXES[k] = [str(a) for a in v["prefixes"]]
                     if v.get("article") not in (None, ""):
                         ARTICLES[k] = str(v["article"]).strip()
                 else:                          # старый формат: просто список написаний
@@ -253,7 +269,7 @@ def save_products():
     tmp = PRODUCTS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         def _entry(k, v):
-            if k not in ARTICLES and k not in FACTORS:
+            if k not in ARTICLES and k not in FACTORS and k not in PREFIXES:
                 return v
             e = {}
             if k in ARTICLES:
@@ -261,6 +277,8 @@ def save_products():
             e["aliases"] = v
             if k in FACTORS:
                 e["factors"] = FACTORS[k]
+            if k in PREFIXES:
+                e["prefixes"] = PREFIXES[k]
             return e
         out = {k: _entry(k, v) for k, v in PRODUCTS.items()}
         json.dump(out, f, ensure_ascii=False, indent=2)
@@ -335,6 +353,11 @@ def _resolve_all_uncached(name: str):
                 sc = 0.90 + 0.05 * len(v) / len(q)
                 if sc > scores.get(canonical, 0):
                     scores[canonical] = sc
+        if len(q) > 1:
+            for canonical, words in PREFIXES.items():
+                keys = {t for w in words for t in _ordered(w)}
+                if (q[0] in keys or q[-1] in keys) and scores.get(canonical, 0) < 0.9:
+                    scores[canonical] = 0.9
     if not scores:
         return 0.0, []
     best = max(scores.values())
@@ -482,7 +505,8 @@ def save_revisions(d):
     schedule_backup()
 
 def session_items(sess):
-    return sorted(sess.get("items", {}).values(), key=lambda i: i["name"].lower())
+    # позиции, из которых всё отняли (0 л), в списках и отчётах не показываем
+    return sorted((i for i in sess.get("items", {}).values() if i["volume_l"] > 1e-9), key=lambda i: i["name"].lower())
 
 def session_total(sess):
     return sum(i["volume_l"] for i in sess.get("items", {}).values())
@@ -504,6 +528,72 @@ def _csv_file(rows, name):
     buf = io.StringIO()
     csv.writer(buf, delimiter=";").writerows(rows)
     bio = io.BytesIO(buf.getvalue().encode("utf-8-sig"))   # BOM — чтобы Excel понял кириллицу
+    bio.name = name
+    return bio
+
+def _xlsx_file(sess, sid: str, items, name: str):
+    """Отчёт по ревизии одним Excel-файлом: «Ревизия», «Журнал вводов», «Инфо». None, если нет openpyxl."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        return None
+    wb = Workbook()
+    head_font, head_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="305496")
+
+    def fill_sheet(ws, header, rows, widths, num_cols=(), text_cols=()):
+        ws.append(header)
+        for c in ws[1]:
+            c.font, c.fill = head_font, head_fill
+            c.alignment = Alignment(vertical="center", wrap_text=True)
+        for r in rows:
+            ws.append(r)
+        for idx, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(idx)].width = w
+        for row in ws.iter_rows(min_row=2):
+            for c in row:
+                if c.column in num_cols:
+                    c.number_format = "0.000"
+                if c.column in text_cols:
+                    c.number_format = "@"
+                c.alignment = Alignment(vertical="top", wrap_text=(c.column in text_cols or c.column >= 5))
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+
+    ws = wb.active
+    ws.title = "Ревизия"
+    rows = [[i["name"], article_of(i["name"]), round(i["volume_l"], 3), i.get("entries", 1),
+             ", ".join(dict.fromkeys(i.get("by", []))), ", ".join(i.get("aliases", []))] for i in items]
+    fill_sheet(ws, ["Позиция", "Артикул", "Литры", "Вводов", "Кто вводил", "Варианты написания"], rows,
+               [52, 11, 10, 9, 24, 50], num_cols=(3,), text_cols=(1, 2))
+    last = len(rows) + 1
+    ws.auto_filter.ref = f"A1:F{last}"
+    total_row = last + 1
+    ws.cell(total_row, 1, "ИТОГО")
+    ws.cell(total_row, 3, f"=SUM(C2:C{last})" if rows else 0)
+    for c in (ws.cell(total_row, 1), ws.cell(total_row, 3)):
+        c.font = Font(bold=True)
+    ws.cell(total_row, 3).number_format = "0.000"
+
+    wl = wb.create_sheet("Журнал вводов")
+    log = [[e["t"], e["who"], e["raw"], round(e["vol"], 4)] for e in sess.get("log", [])]
+    fill_sheet(wl, ["Время", "Кто", "Как ввёл", "Литры"], log, [20, 22, 60, 10], num_cols=(4,))
+    for row in wl.iter_rows(min_row=2):
+        row[2].alignment = Alignment(vertical="top", wrap_text=True)
+
+    wi = wb.create_sheet("Инфо")
+    for r in [["Ревизия", sid], ["Начата", sess.get("started_at", "—")], ["Начал", sess.get("started_by", "—")],
+              ["Закрыта", sess.get("closed_at", "—")], ["Закрыл", sess.get("closed_by", "—")],
+              ["Позиций", len(items)], ["Всего, л", round(session_total(sess), 3)]]:
+        wi.append(r)
+    wi.column_dimensions["A"].width, wi.column_dimensions["B"].width = 14, 30
+    for row in wi.iter_rows():
+        row[0].font = Font(bold=True)
+        row[1].alignment = Alignment(horizontal="left")
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
     bio.name = name
     return bio
 
@@ -532,10 +622,14 @@ async def send_report(ctx, sess, sid: str):
     for admin in ADMIN_IDS:
         try:
             await ctx.bot.send_message(admin, text)
-            await ctx.bot.send_document(admin, _csv_file(summary, f"revision_{sid}.csv"))
-            if len(raw) > 1:
-                await ctx.bot.send_document(admin, _csv_file(raw, f"revision_{sid}_log.csv"),
-                                            caption="Сырые вводы: кто и что написал")
+            xlsx = _xlsx_file(sess, sid, items, f"revision_{sid}.xlsx")
+            if xlsx is not None:                       # основной вариант: один Excel-файл (сводка + журнал + инфо)
+                await ctx.bot.send_document(admin, xlsx, caption="📊 Отчёт по ревизии (Excel)")
+            else:                                      # запасной: если на хостинге не поставился openpyxl
+                await ctx.bot.send_document(admin, _csv_file(summary, f"revision_{sid}.csv"))
+                if len(raw) > 1:
+                    await ctx.bot.send_document(admin, _csv_file(raw, f"revision_{sid}_log.csv"),
+                                                caption="Сырые вводы: кто и что написал")
         except Exception as e:
             print(f"[ревизия] не удалось отправить отчёт админу {admin}: {e}")
 
@@ -871,9 +965,9 @@ async def ask_ambiguous(message, ctx, line: str, r: dict, batch=None):
     store[qid] = {"line": line, "options": r["options"], "batch": batch}
     opts = r["options"]
     if len(opts) == 2:
-        text = f"❓ Уточни, «{r['name']}» ({ru(r['vol'])} л) — это «{opts[0]}» или «{opts[1]}»?"
+        text = f"❓ Уточни, «{r['name']}» ({'−' if r['vol'] < 0 else ''}{ru(abs(r['vol']))} л) — это «{opts[0]}» или «{opts[1]}»?"
     else:
-        text = f"❓ Уточни, что за «{r['name']}» ({ru(r['vol'])} л):"
+        text = f"❓ Уточни, что за «{r['name']}» ({'−' if r['vol'] < 0 else ''}{ru(abs(r['vol']))} л):"
     rows = [[InlineKeyboardButton(o[:60], callback_data=f"amb|{i}|{qid}")] for i, o in enumerate(opts)]
     rows.append([InlineKeyboardButton("⏭ Пропустить", callback_data=f"amb|skip|{qid}")])
     await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
@@ -957,10 +1051,16 @@ def apply_premix(sess, cname: str, vol_l: float, uid: int, who: str, batch, raw:
     if not ings:
         return {"ok": False, "err": "empty", "msg": f"❌ {raw} — у «{cname}» в cocktails.json нет состава премикса"}
     base = c.get("base_ml") or sum(i["amount"] for i in ings if (i.get("unit") or "мл") == "мл")
-    k = (vol_l * 1000) / base if base else 0
+    sign = -1 if vol_l < 0 else 1
+    k = (abs(vol_l) * 1000) / base if base else 0
     batch = batch or uuid.uuid4().hex[:8]
-    via = f"{cname} {ru(vol_l)} л"
-    lines, total = [f"{c.get('emoji', '🍹')} {cname} — {ru(vol_l)} л премикса, записано по ингредиентам:"], 0.0
+    via = f"{cname} {'−' if sign < 0 else ''}{ru(abs(vol_l))} л"
+    import copy
+    backup = (copy.deepcopy(sess.get("items", {})), copy.deepcopy(sess.get("log", []))) if sign < 0 else None
+    failed = []
+    lines, total = [f"{c.get('emoji', '🍹')} {cname} — "
+                    + (f"отнято {ru(abs(vol_l))} л премикса, снято по ингредиентам:" if sign < 0
+                       else f"{ru(vol_l)} л премикса, записано по ингредиентам:")], 0.0
     for i in ings:
         unit = (i.get("unit") or "мл").lower()
         amt = i["amount"] * k
@@ -973,7 +1073,7 @@ def apply_premix(sess, cname: str, vol_l: float, uid: int, who: str, batch, raw:
             continue
         if liters < 0.00005:
             continue
-        line = f"{i['name']} {liters:.4f} л"
+        line = f"{i['name']} {'-' if sign < 0 else ''}{liters:.4f} л"
         # к продукту привязываем только при точном совпадении названия: «Кордиал Манго-Дыня» не должен
         # превращаться в «Кордиал ежевика-манго»
         best, tied = resolve_all(i["name"])
@@ -989,6 +1089,12 @@ def apply_premix(sess, cname: str, vol_l: float, uid: int, who: str, batch, raw:
             lines.append("• " + r["msg"].split(" ", 1)[1] + note)
         else:
             lines.append("• " + r["msg"])
+            failed.append(r["msg"])
+    if failed and backup is not None:               # вычитание — «всё или ничего», чтобы не снять половину состава
+        sess["items"], sess["log"] = backup
+        return {"ok": False, "err": "toomuch",
+                "msg": f"❌ {cname}: не отнял ничего — для некоторых ингредиентов не хватает записанного:\n"
+                       + "\n".join(failed)}
     return {"ok": True, "msg": "\n".join(lines), "vol": total, "it": None, "assumed_ml": assumed_ml,
             "premix": True, "batch": batch}
 
@@ -1000,8 +1106,10 @@ def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None, via=
     if not parsed:
         return {"ok": False, "err": "parse", "msg": f"❌ {raw} — не понял (нужны название и объём)"}
     name, vol, assumed_ml = parsed
-    if vol <= 0:
-        return {"ok": False, "err": "zero", "msg": f"❌ {raw} — объём должен быть больше нуля"}
+    if vol == 0:
+        return {"ok": False, "err": "zero", "msg": f"❌ {raw} — объём не может быть нулевым"}
+    sub = vol < 0                                # «джин -0,5»: отнять уже посчитанное (отдали в зал)
+    plus = re.search(r"(?:^|\s)(\d[\d.,]*\s*(?:мл|ml|л|l)?(?:\s*\+\s*\d[\d.,]*\s*(?:мл|ml|л|l)?)+)\s*$", clean, re.I)
     items = sess.setdefault("items", {})
     typed = name
     if not force and not nested:                # «Ямал 0,8» — это премикс: раскладываем на продукты
@@ -1016,12 +1124,13 @@ def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None, via=
             return {"ok": False, "err": "ambiguous", "options": opts, "name": name, "vol": vol,
                     "msg": f"❓ {raw} — нужно уточнить (вопрос ниже)"}
         canonical = resolve(name)
-    conv = ""
+    conv = f" ({plus.group(1).strip()})" if plus else ""
     if canonical:
         name = canonical
         fac = volume_factor(canonical, typed)
         if fac != 1.0:
-            conv = f" (из {ru(vol)} л, ×{fac:g})" if fac > 1 or abs(1 / fac - round(1 / fac)) > 1e-9 else f" (из {ru(vol)} л, ÷{1 / fac:g})"
+            conv += (f" (из {ru(abs(vol))} л, ×{fac:g})" if fac > 1 or abs(1 / fac - round(1 / fac)) > 1e-9
+                     else f" (из {ru(abs(vol))} л, ÷{1 / fac:g})")
             vol = round(vol * fac, 6)
     if canonical:
         # Позиция словаря: сливаем только с записью ТОГО ЖЕ названия (иначе «Хопперс» склеится с «Хопперс мандарин»)
@@ -1029,15 +1138,27 @@ def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None, via=
         key = next((k for k, it_ in items.items() if canon(it_["name"]) == cn), None)
     else:
         key = find_existing(items, name)
+    if sub:
+        if key is None:
+            return {"ok": False, "err": "nothing",
+                    "msg": f"❌ «{typed}»: в ревизии такой позиции ещё нет, отнимать не из чего"}
+        have = items[key]["volume_l"]
+        if abs(vol) > have + 1e-9:
+            return {"ok": False, "err": "toomuch",
+                    "msg": f"❌ {items[key]['name']}: в ревизии всего {ru(have)} л, отнять {ru(abs(vol))} л нельзя"}
     if key is not None:
         it = items[key]
-        it["volume_l"] = it["volume_l"] + vol
+        it["volume_l"] = round(it["volume_l"] + vol, 6)
         it["entries"] = it.get("entries", 1) + 1
         it.setdefault("aliases", [])
         if typed != it["name"] and typed not in it["aliases"]:
             it["aliases"].append(typed)
-        msg = (f"➕ {it['name']}: +{ru(vol)} л{conv}" if typed == it["name"]
-               else f"➕ «{typed}» → записано в «{it['name']}»: +{ru(vol)} л{conv}")
+        if sub:
+            msg = (f"➖ {it['name']}: −{ru(abs(vol))} л{conv} → осталось {ru(it['volume_l'])} л" if typed == it["name"]
+                   else f"➖ «{typed}» → {it['name']}: −{ru(abs(vol))} л{conv} → осталось {ru(it['volume_l'])} л")
+        else:
+            msg = (f"➕ {it['name']}: +{ru(vol)} л{conv}" if typed == it["name"]
+                   else f"➕ «{typed}» → записано в «{it['name']}»: +{ru(vol)} л{conv}")
     else:
         key = new_key(name)
         if key in items:
@@ -1058,7 +1179,7 @@ def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None, via=
     if batch:
         entry["batch"] = batch
     sess.setdefault("log", []).append(entry)
-    return {"ok": True, "msg": msg, "vol": vol, "it": it, "assumed_ml": assumed_ml}
+    return {"ok": True, "msg": msg, "vol": vol, "it": it, "assumed_ml": assumed_ml, "sub": sub}
 
 def _revert_entry(sess, e):
     """Откатывает одну запись лога."""
@@ -1365,7 +1486,7 @@ except Exception:
 
 WORKERS = {
     "mikhail": {"name": "Михаил", "id": 673200483},
-    "timofey": {"name": "Тимофей", "id": 333805129},      # админ
+    "tim": {"name": "Тим", "id": 333805129},      # админ
 }
 ACTIVITY_FILE = _data("activity_log.jsonl")
 HOURS_FILE = _data("work_hours.json")
@@ -1601,7 +1722,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
-BOT_VERSION = "2026-12-14-m"
+BOT_VERSION = "2026-12-14-o"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2000,8 +2121,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if not r["ok"]:
                 if r["err"] == "ambiguous":
                     return await ask_ambiguous(update.message, ctx, text, r)
-                if r["err"] == "zero":
-                    return await update.message.reply_text("Объём должен быть больше нуля.")
+                if r["err"] in ("nothing", "toomuch", "empty", "zero"):
+                    return await update.message.reply_text(r["msg"])
                 return await update.message.reply_text(
                     "Не понял позицию.\nФормат: название и объём в литрах.\n"
                     "Например: лаб 50 11,3\n"
@@ -2024,8 +2145,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             tail = f"Итого по позиции: {ru(it['volume_l'])} л"
             if it.get("entries", 1) > 1:
                 tail += f" ({it['entries']} ввода)"
+            if r.get("sub"):
+                tail = ""
             return await update.message.reply_text(
-                f"{added}\n{tail}", reply_markup=rev_work_kb())
+                f"{added}\n{tail}".rstrip(), reply_markup=rev_work_kb())
 
         # --- пачка: каждая строка — отдельная позиция ---
         batch = uuid.uuid4().hex[:8]
@@ -2040,7 +2163,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 asks.append((line, r))
         if ok_n:
             save_revisions(data)
-        head = f"📥 Принято {ok_n} из {len(lines)} · +{ru(total)} л"
+        head = f"📥 Принято {ok_n} из {len(lines)} · {'+' if total >= 0 else '−'}{ru(abs(total))} л"
         if asks:
             head += f" · ждут уточнения: {len(asks)}"
         foot = f"Всего в ревизии: {ru(session_total(sess))} л"

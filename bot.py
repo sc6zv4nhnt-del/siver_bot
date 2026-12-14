@@ -1364,7 +1364,7 @@ def inf_kb(names, page=0, paged=True):
             nav.append(InlineKeyboardButton("▶️", callback_data=f"inf|page|{page + 1}"))
         rows.append(nav)
     if paged:
-        rows.insert(0, [InlineKeyboardButton(BTN_ORDER_TEXT, callback_data="inf|order")])
+        rows.append([InlineKeyboardButton("← Назад", callback_data="inf|menu")])
     if not paged:
         rows.append([InlineKeyboardButton("📋 Весь список", callback_data="inf|page|0")])
     return InlineKeyboardMarkup(rows)
@@ -1446,28 +1446,31 @@ def order_text(text: str) -> str:
 
 INF_HINT = "Выбери настойку из списка или напиши название для поиска 👇"
 
+def section_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🧪 Настойки", callback_data="inf|page|0")],
+        [InlineKeyboardButton(BTN_ORDER_TEXT, callback_data="inf|order")],
+    ])
+
 async def show_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    refresh_infusions()
-    ctx.user_data["mode"] = "inf_search"
-    if not INFUSIONS:
-        return await update.message.reply_text(
-            "⚙️ Системное\nКаталог настоек пока пуст." +
-            (f"\nОшибка в {INFUSIONS_FILE}: {_inf_error}" if _inf_error else ""))
-    await update.message.reply_text(f"⚙️ Системное\n{INF_HINT}",
-                                    reply_markup=inf_kb(list(INFUSIONS), 0))
+    ctx.user_data.pop("mode", None)
+    await update.message.reply_text("⚙️ Системное. Выбери действие:", reply_markup=section_kb())
 
 async def on_infusion_button(q, ctx, d: str):
     refresh_infusions()
     parts = d.split("|")
     action = parts[1] if len(parts) > 1 else ""
+    if action == "menu":
+        ctx.user_data.pop("mode", None)
+        return await q.edit_message_text("⚙️ Системное. Выбери действие:", reply_markup=section_kb())
     if action == "order":
         ctx.user_data["mode"] = "inf_order"
         return await q.edit_message_text(ORDER_HINT, reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("← К списку", callback_data="inf|page|0")]]))
+            [[InlineKeyboardButton("← Назад", callback_data="inf|menu")]]))
     if action == "page":
         ctx.user_data["mode"] = "inf_search"
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-        return await q.edit_message_text(f"⚙️ Системное\n{INF_HINT}",
+        return await q.edit_message_text(f"🧪 Настойки\n{INF_HINT}" if INFUSIONS else "Каталог настоек пока пуст.",
                                          reply_markup=inf_kb(list(INFUSIONS), page))
     if action == "pick":
         name = inf_by_id(parts[2]) if len(parts) > 2 else None
@@ -1489,7 +1492,7 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
     mode = ctx.user_data.get("mode")
     if mode == "inf_order":
         chunks = chunk_lines(order_text(text).split("\n"))
-        back = InlineKeyboardMarkup([[InlineKeyboardButton("← К списку", callback_data="inf|page|0")]])
+        back = InlineKeyboardMarkup([[InlineKeyboardButton("← Назад", callback_data="inf|menu")]])
         for i, ch in enumerate(chunks):
             await update.message.reply_text(ch, reply_markup=back if i == len(chunks) - 1 else None)
         return
@@ -1808,7 +1811,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     days = sum(len(v) for v in data.values())
     await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
 
-BOT_VERSION = "2026-12-14-q"
+BOT_VERSION = "2026-12-14-r"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):

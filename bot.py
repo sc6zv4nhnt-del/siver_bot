@@ -633,7 +633,7 @@ async def send_report(ctx, sess, sid: str):
         except Exception as e:
             print(f"[ревизия] не удалось отправить отчёт админу {admin}: {e}")
 
-# ---------- клавитуры ----------
+# ---------- клавиатуры ----------
 
 BTN_COCKTAILS = "🍹 Коктейли"
 BTN_CALC = "🧮 Калькулятор премиксов"

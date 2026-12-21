@@ -713,7 +713,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if err:
         await update.message.reply_text(
             f"Ошибка в cocktails.json:\n{err}\n\nИспользую прошлую версию рецептов.")
-    await update.message.reply_text("👇", reply_markup=main_reply_kb())
+    await update.message.reply_text("Хэлоу", reply_markup=main_reply_kb())
     await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
 
 async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1449,7 +1449,7 @@ def order_text(text: str) -> str:
         out += [""] + notes
     return "\n".join(out)
 
-INF_HINT = "Выбери настойку из списка или напиши название для поиска 👇"
+INF_HINT = "Выбери настойку из списка или напиши название для поиска"
 
 def section_kb():
     return InlineKeyboardMarkup([
@@ -1506,7 +1506,7 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
         if not name or name not in INFUSIONS:
             ctx.user_data["mode"] = "inf_search"
             return await update.message.reply_text(
-                "Выбери настойку из списка 👇", reply_markup=inf_kb(list(INFUSIONS), 0))
+                "Выбери настойку из списка", reply_markup=inf_kb(list(INFUSIONS), 0))
         ml = parse_volume(text)
         if not ml or ml <= 0:
             return await update.message.reply_text("Не понял объём. Например: 3 или 500 мл")
@@ -1522,7 +1522,7 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
             "Ничего не нашёл. Попробуй другое слово или открой весь список.",
             reply_markup=inf_kb(list(INFUSIONS), 0))
     await update.message.reply_text(
-        f"Найдено: {len(found)}. Выбери 👇" if len(found) > 1 else "Нашёл 👇",
+        f"Найдено: {len(found)}. Выбери" if len(found) > 1 else "Нашёл",
         reply_markup=inf_kb(found, paged=False))
 
 # ---------- заготовки (сироп, основы для морса) ----------
@@ -1682,7 +1682,7 @@ def prep_comp_text(name: str, node: dict) -> str:
 async def open_preps(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_preps()
     ctx.user_data.pop("mode", None)
-    await update.message.reply_text("🥫 Заготовки. Выбери 👇" if PREPS else "Заготовок пока нет.",
+    await update.message.reply_text("🥫 Заготовки. Выбери" if PREPS else "Заготовок пока нет.",
                                     reply_markup=prep_kb("-", {"items": PREPS}, update.effective_user.id))
 
 async def on_prep_button(q, ctx, d: str):
@@ -1754,7 +1754,7 @@ async def on_prep_button(q, ctx, d: str):
     if node is None:
         return await q.edit_message_text("Такого пункта больше нет.", reply_markup=root())
     if node.get("items"):
-        return await q.edit_message_text(f"{node.get('emoji', '🥫')} {name}. Выбери 👇" if path != "-" else "🥫 Заготовки. Выбери 👇",
+        return await q.edit_message_text(f"{node.get('emoji', '🥫')} {name}. Выбери" if path != "-" else "🥫 Заготовки. Выбери",
                                          reply_markup=prep_kb(path, node, uid))
     if not prep_ready(node) and not (worker_key(uid) and node.get("track")):
         return await q.edit_message_text(prep_comp_text(name, node), reply_markup=prep_back_kb(path))
@@ -1771,7 +1771,7 @@ async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str
     uid = update.effective_user.id
     if not node or (not prep_ready(node) and not (worker_key(uid) and node.get("track"))):
         ctx.user_data.pop("mode", None)
-        return await update.message.reply_text("Выбери заготовку из списка 👇",
+        return await update.message.reply_text("Выбери заготовку из списка",
                                                reply_markup=prep_kb("-", {"items": PREPS}, uid))
     ml = parse_volume(text)
     if not ml or ml <= 0:
@@ -1830,7 +1830,7 @@ def seed_prep_log():
             prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
 
 VERSION_FILE = _data("notified_version.json")
-UPDATE_NOTE = "Новое в боте: Возможность послать нахуй Надю с Ирой"
+UPDATE_NOTE = ""
 
 async def notify_update(app):
     """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
@@ -2696,7 +2696,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not name or name not in COCKTAILS:
             ctx.user_data.pop("mode", None)
             return await update.message.reply_text(
-                "Выбери коктейль кнопкой внизу 👇", reply_markup=main_reply_kb())
+                "Выбери коктейль кнопкой внизу", reply_markup=main_reply_kb())
         ml = parse_volume(text)
         if not ml or ml <= 0:
             return await update.message.reply_text("Не понял объём. Например: 0.5 или 500")
@@ -2706,7 +2706,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             reply_markup=list_kb("calc"))
 
     return await update.message.reply_text(
-        "Выбери кнопку внизу 👇", reply_markup=main_reply_kb())
+        "Выбери кнопку внизу", reply_markup=main_reply_kb())
 
 # ---------- доступ только для одобренных ----------
 

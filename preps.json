@@ -1,0 +1,53 @@
+{
+  "Сахарный сироп": {
+    "emoji": "🍯",
+    "base_l": 1,
+    "ingredients": [],
+    "method": ""
+  },
+  "Основа для морса": {
+    "emoji": "🥤",
+    "items": {
+      "Чёрная смородина": {
+        "emoji": "🫐",
+        "base_l": 1,
+        "ingredients": [
+          {"name": "Ягода с/м", "amount": null, "unit": "г"},
+          {"name": "Сахар", "amount": null, "unit": "г"},
+          {"name": "Вода", "amount": null, "unit": "мл"}
+        ],
+        "method": ""
+      },
+      "Малина": {
+        "emoji": "🍓",
+        "base_l": 1,
+        "ingredients": [
+          {"name": "Ягода с/м", "amount": null, "unit": "г"},
+          {"name": "Сахар", "amount": null, "unit": "г"},
+          {"name": "Вода", "amount": null, "unit": "мл"}
+        ],
+        "method": ""
+      },
+      "Клюква": {
+        "emoji": "🔴",
+        "base_l": 1,
+        "ingredients": [
+          {"name": "Ягода с/м", "amount": null, "unit": "г"},
+          {"name": "Сахар", "amount": null, "unit": "г"},
+          {"name": "Вода", "amount": null, "unit": "мл"}
+        ],
+        "method": ""
+      },
+      "Облепиха": {
+        "emoji": "🟠",
+        "base_l": 1,
+        "ingredients": [
+          {"name": "Ягода с/м", "amount": null, "unit": "г"},
+          {"name": "Сахар", "amount": null, "unit": "г"},
+          {"name": "Вода", "amount": null, "unit": "мл"}
+        ],
+        "method": ""
+      }
+    }
+  }
+}

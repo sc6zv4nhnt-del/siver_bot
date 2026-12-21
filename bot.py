@@ -639,6 +639,7 @@ BTN_COCKTAILS = "🍹 Коктейли"
 BTN_CALC = "🧮 Калькулятор премиксов"
 BTN_REV = "💀 Ревизия"
 BTN_HOURS = "⏱ Учёт рабочих часов"
+BTN_PREPS = "🥫 Заготовки"
 BTN_NASTOYKI = "⚙️ Системное"
 
 def main_reply_kb():
@@ -648,6 +649,7 @@ def main_reply_kb():
             [KeyboardButton(BTN_CALC)],
             [KeyboardButton(BTN_REV)],
             [KeyboardButton(BTN_HOURS)],
+            [KeyboardButton(BTN_PREPS)],
             [KeyboardButton(BTN_NASTOYKI)],
         ],
         resize_keyboard=True,
@@ -734,6 +736,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if d == "noop":
         return
+
+    if d.startswith("prep|"):
+        return await on_prep_button(q, ctx, d)
 
     if d.startswith("inf|"):
         return await on_infusion_button(q, ctx, d)
@@ -1520,6 +1525,111 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
         f"Найдено: {len(found)}. Выбери 👇" if len(found) > 1 else "Нашёл 👇",
         reply_markup=inf_kb(found, paged=False))
 
+# ---------- заготовки (сироп, основы для морса) ----------
+# Данные: preps.json. Узел с "items" — подраздел, узел с "ingredients" — рецепт.
+# amount — на base_l литров готовой заготовки; пока amount = null, бот показывает только состав.
+
+PREPS_FILE = "preps.json"
+PREPS = {}
+_preps_mtime = 0.0
+
+def refresh_preps():
+    global PREPS, _preps_mtime
+    try:
+        mtime = os.path.getmtime(PREPS_FILE)
+        if mtime == _preps_mtime:
+            return
+        _preps_mtime = mtime
+        with open(PREPS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            PREPS = data
+    except Exception as e:
+        print(f"[заготовки] ошибка в {PREPS_FILE}: {e}")
+
+refresh_preps()
+
+def prep_get(path: str):
+    """Узел по пути из номеров («1.2»); «-» — корень. Возвращает (название, узел) или (None, None)."""
+    name, node = "Заготовки", {"items": PREPS}
+    try:
+        for i in ([] if path == "-" else path.split(".")):
+            name = list(node["items"])[int(i)]
+            node = node["items"][name]
+    except (KeyError, IndexError, ValueError):
+        return None, None
+    return name, node
+
+def prep_parent(path: str) -> str:
+    return path.rsplit(".", 1)[0] if "." in path else "-"
+
+def prep_back_kb(path: str):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("← Назад", callback_data=f"prep|o|{prep_parent(path)}")]])
+
+def prep_kb(path: str, node: dict):
+    rows = []
+    for i, (n, c) in enumerate((node.get("items") or {}).items()):
+        p = i if path == "-" else f"{path}.{i}"
+        rows.append([InlineKeyboardButton(f"{c.get('emoji', '🥫')} {n}", callback_data=f"prep|o|{p}")])
+    if path != "-":
+        rows.append([InlineKeyboardButton("← Назад", callback_data=f"prep|o|{prep_parent(path)}")])
+    return InlineKeyboardMarkup(rows)
+
+def prep_ready(node: dict) -> bool:
+    ing = node.get("ingredients") or []
+    return bool(ing) and all(i.get("amount") is not None for i in ing)
+
+def prep_text(name: str, node: dict, liters: float) -> str:
+    k = liters / float(node.get("base_l") or 1)
+    lines = [f"{node.get('emoji', '🥫')} Для {ru(liters)} л «{name}»:", ""]
+    lines += [f"• {i['name']} — {fmt_inf_amount(float(i['amount']) * k, i.get('unit', ''))}" for i in node["ingredients"]]
+    if node.get("note"):
+        lines += ["", node["note"]]
+    if node.get("method"):
+        lines += ["", "📋 Приготовление:", node["method"]]
+    return "\n".join(lines)
+
+async def open_preps(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    refresh_preps()
+    ctx.user_data.pop("mode", None)
+    await update.message.reply_text("🥫 Заготовки. Выбери 👇" if PREPS else "Заготовок пока нет.",
+                                    reply_markup=prep_kb("-", {"items": PREPS}))
+
+async def on_prep_button(q, ctx, d: str):
+    refresh_preps()
+    ctx.user_data.pop("mode", None)
+    path = d.split("|", 2)[-1] if d.count("|") >= 2 else "-"
+    name, node = prep_get(path)
+    if node is None:
+        return await q.edit_message_text("Такого пункта больше нет.", reply_markup=prep_kb("-", {"items": PREPS}))
+    if node.get("items"):
+        return await q.edit_message_text(f"{node.get('emoji', '🥫')} {name}. Выбери 👇" if path != "-" else "🥫 Заготовки. Выбери 👇",
+                                         reply_markup=prep_kb(path, node))
+    if not prep_ready(node):
+        ing = node.get("ingredients") or []
+        lines = [f"{node.get('emoji', '🥫')} {name}", ""]
+        if ing:
+            lines += ["Состав:"] + [f"• {i['name']}" for i in ing] + [""]
+        lines.append("Раскладка пока не заполнена.")
+        return await q.edit_message_text("\n".join(lines), reply_markup=prep_back_kb(path))
+    ctx.user_data["mode"] = "prep_vol"
+    ctx.user_data["prep_path"] = path
+    await q.edit_message_text(f"{node.get('emoji', '🥫')} «{name}»\nКакой объём нужен? Например: 3 (литры) или 500 мл",
+                              reply_markup=prep_back_kb(path))
+
+async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    refresh_preps()
+    path = ctx.user_data.get("prep_path", "-")
+    name, node = prep_get(path)
+    if not node or not prep_ready(node):
+        ctx.user_data.pop("mode", None)
+        return await update.message.reply_text("Выбери заготовку из списка 👇",
+                                               reply_markup=prep_kb("-", {"items": PREPS}))
+    ml = parse_volume(text)
+    if not ml or ml <= 0:
+        return await update.message.reply_text("Не понял объём. Например: 3 или 500 мл")
+    await update.message.reply_text(prep_text(name, node, ml / 1000), reply_markup=prep_back_kb(path))
+
 async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if section_open(uid):
@@ -1671,6 +1781,8 @@ def set_hours(key: str, uid: int, date_iso: str, new: float, action: str, raw: s
 _APP = None
 _backup_task = None
 _last_pin = {}
+_backup_dirty = False
+_restore_ok = False
 
 STATE_FILES = {            # что входит в резервную копию: имя в копии -> путь на диске
     "revisions.json": lambda: REV_FILE,
@@ -1703,18 +1815,78 @@ def build_bundle() -> dict:
             "hours_lines": _count_lines(files.get("work_hours_log.jsonl", "")),
             "sessions": sessions, "files": files}
 
+def _json(text: str, default):
+    try:
+        v = json.loads(text)
+        return v if isinstance(v, type(default)) else default
+    except Exception:
+        return default
+
+def _write(path: str, text: str):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+def _merge_lines(a: str, b: str, key) -> str:
+    """Объединяет два журнала без повторов, по порядку времени."""
+    lines = dict.fromkeys(ln for ln in (a + "\n" + b).splitlines() if _json(ln, {}))
+    return "".join(ln + "\n" for ln in sorted(lines, key=lambda ln: key(_json(ln, {}))))
+
+def _hours_key(e: dict):
+    t = str(e.get("ts", ""))                      # дд.мм.гггг чч:мм:сс
+    return t[6:10], t[3:5], t[:2], t[11:]
+
 def apply_bundle(bundle: dict) -> str:
-    """Кладёт файлы из копии на диск (то, что было, откладывает в *.before-restore-…)."""
-    stamp = int(time.time())
-    for name, text in (bundle.get("files") or {}).items():
-        if name not in STATE_FILES:
+    """ОБЪЕДИНЯЕТ копию с тем, что есть на диске. Старая или неполная копия ничего не стирает."""
+    files = bundle.get("files") or {}
+    local = {n: _read_text(p()) for n, p in STATE_FILES.items()}
+
+    # часы: складываем журналы и заново собираем по ним таблицу
+    log = _merge_lines(local["work_hours_log.jsonl"], files.get("work_hours_log.jsonl", ""), _hours_key)
+    hours = {}
+    for src in (files.get("work_hours.json", ""), local["work_hours.json"]):
+        for who, days in _json(src, {}).items():
+            hours.setdefault(who, {}).update(days)
+    for ln in log.splitlines():
+        e = _json(ln, {})
+        try:
+            if e["new"] is None:
+                hours.get(e["profile"], {}).pop(e["date"], None)
+            else:
+                hours.setdefault(e["profile"], {})[e["date"]] = {"hours": e["new"], "updated": e["ts"]}
+        except KeyError:
             continue
-        path = STATE_FILES[name]()
-        if os.path.exists(path):
-            os.replace(path, f"{path}.before-restore-{stamp}")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
-    return f"записей часов в журнале: {bundle.get('hours_lines', 0)}, ревизий: {bundle.get('sessions', 0)}"
+    if log:
+        _write(HOURS_LOG, log)
+    if hours:
+        _write(HOURS_FILE, json.dumps(hours, ensure_ascii=False, indent=1, sort_keys=True))
+
+    # ревизии: берём все; из двух версий одной — ту, где больше записей; удалённые не возвращаем
+    trash_name = "revisions_deleted.json"
+    trash = {**_json(files.get(trash_name, ""), {}), **_json(local[trash_name], {})}
+    if trash:
+        _write(STATE_FILES[trash_name](), json.dumps(trash, ensure_ascii=False))
+    old = _json(files.get("revisions.json", ""), {})
+    cur = _json(local["revisions.json"], {})
+    sessions = dict(cur.get("sessions", {}))
+    for sid, sess in old.get("sessions", {}).items():
+        if sid not in sessions or len(sess.get("log", [])) > len(sessions[sid].get("log", [])):
+            sessions[sid] = sess
+    sessions = {k: v for k, v in sorted(sessions.items()) if k not in trash}
+    if sessions:
+        active = cur.get("active") if cur.get("sessions") else old.get("active")
+        _write(REV_FILE, json.dumps({"active": active if active in sessions else None, "sessions": sessions},
+                                    ensure_ascii=False, indent=2))
+
+    # доступы: из копии только если на диске их нет (чтобы не вернуть удалённых)
+    for name in ("access.json", "section_access.json"):
+        if not local[name] and files.get(name):
+            _write(STATE_FILES[name](), files[name])
+    act = _merge_lines(local["activity_log.jsonl"], files.get("activity_log.jsonl", ""), lambda e: str(e.get("ts", "")))
+    if act:
+        _write(ACTIVITY_FILE, act)
+    return f"записей часов в журнале: {_count_lines(log)}, ревизий: {len(sessions)}"
 
 def schedule_backup():
     """Через пару секунд после любой записи данных присылает админу копию и закрепляет её в чате."""
@@ -1725,62 +1897,69 @@ def schedule_backup():
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
+    global _backup_dirty
+    _backup_dirty = True
     if _backup_task and not _backup_task.done():
-        return                                  # уже запланирована — возьмёт самые свежие данные
+        return                                  # идущая копия увидит флаг и отправит ещё раз
     _backup_task = loop.create_task(_do_backup())
 
 async def _do_backup():
-    import io
+    global _backup_dirty
     await asyncio.sleep(3)
-    raw = json.dumps(build_bundle(), ensure_ascii=False).encode("utf-8")
-    for admin in ADMIN_IDS:
-        try:
-            msg = await _APP.bot.send_document(
-                admin, io.BytesIO(raw), filename="bot_state.json",
-                caption=f"💾 Копия данных бота · {datetime.now().strftime('%d.%m %H:%M')}", disable_notification=True)
-            await _APP.bot.pin_chat_message(admin, msg.message_id, disable_notification=True)
-            prev = _last_pin.get(admin)
-            if prev:
-                try:
+    if not _restore_ok:                       # при запуске копию прочитать не вышло — сначала дочитываем
+        await restore_from_telegram(_APP)
+    while True:
+        _backup_dirty = False
+        raw = json.dumps(build_bundle(), ensure_ascii=False).encode("utf-8")
+        for admin in ADMIN_IDS:
+            try:
+                msg = await _APP.bot.send_document(
+                    admin, io.BytesIO(raw), filename="bot_state.json",
+                    caption=f"💾 Копия данных бота · {datetime.now().strftime('%d.%m %H:%M')}", disable_notification=True)
+                if not _restore_ok:           # не закрепляем поверх копии, которую ещё не прочитали
+                    continue
+                await _APP.bot.pin_chat_message(admin, msg.message_id, disable_notification=True)
+                prev = _last_pin.get(admin)
+                _last_pin[admin] = msg.message_id
+                if prev:
                     await _APP.bot.unpin_chat_message(admin, message_id=prev)
-                except Exception:
-                    pass
-            _last_pin[admin] = msg.message_id
-        except Exception as e:
-            print(f"[копия] не удалось отправить/закрепить у админа {admin}: {e}")
+            except Exception as e:
+                print(f"[копия] не удалось отправить/закрепить у админа {admin}: {e}")
+        if not _backup_dirty:                 # пока отправляли, ничего нового не записали
+            return
 
 async def restore_from_telegram(app) -> str:
-    """При запуске ищет закреплённую копию данных в чате с админом. Если в ней данных больше, чем на диске, — восстанавливает."""
-    local_lines = _count_lines(_read_text(HOURS_LOG))
-    try:
-        local_sessions = len(load_revisions().get("sessions", {}))
-    except Exception:
-        local_sessions = 0
+    """Читает закреплённые копии у всех админов и объединяет их с тем, что есть на диске."""
+    global _restore_ok
+    ok, found, info = True, [], ""
     for admin in ADMIN_IDS:
         try:
-            chat = await app.bot.get_chat(admin)
-            pm = chat.pinned_message
-            if not (pm and pm.document and pm.document.file_name == "bot_state.json"):
+            pm = (await app.bot.get_chat(admin)).pinned_message
+            doc = getattr(pm, "document", None)
+            if not (doc and (doc.file_name or "").startswith("bot_state")):
                 continue
             _last_pin[admin] = pm.message_id
             tmp = _data("bot_state.incoming")
-            await (await pm.document.get_file()).download_to_drive(tmp)
+            await (await doc.get_file()).download_to_drive(tmp)
             bundle = json.loads(_read_text(tmp))
             os.remove(tmp)
-            if bundle.get("hours_lines", 0) > local_lines or bundle.get("sessions", 0) > local_sessions:
-                return "♻️ Диск был пуст или старый — восстановил данные из копии в Telegram (" + \
-                       apply_bundle(bundle) + f", копия от {bundle.get('saved', '?')})."
-            return ""
+            info = apply_bundle(bundle)
+            found.append(bundle.get("saved", "?"))
         except Exception as e:
+            ok = False
             print(f"[копия] не удалось прочитать закреплённую копию у админа {admin}: {e}")
-    return ""
+    _restore_ok = ok
+    if found:
+        return f"♻️ Сверил данные с копией от {', '.join(found)}: {info}."
+    return "⚠️ Закреплённую копию прочитать не удалось." if not ok else "⚠️ Закреплённой копии в чате нет."
 
 async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Админ присылает боту work_hours_log.jsonl (из копии в чате) — часы восстанавливаются из него."""
     if update.effective_user.id not in ADMIN_IDS or not update.message or not update.message.document:
         return
     doc = update.message.document
-    if doc.file_name == "bot_state.json":                      # полная копия (часы + ревизии + доступы)
+    fname = doc.file_name or ""
+    if fname.startswith("bot_state") and fname.endswith(".json"):                      # полная копия (часы + ревизии + доступы)
         tmpb = _data("bot_state.incoming")
         await (await doc.get_file()).download_to_drive(tmpb)
         try:
@@ -1791,27 +1970,21 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         finally:
             if os.path.exists(tmpb):
                 os.remove(tmpb)
-        return await update.message.reply_text(f"✅ Данные восстановлены ({info}). Перезапусти бота, чтобы всё подхватилось.")
-    if doc.file_name != "work_hours_log.jsonl":
-        return
+        schedule_backup()
+        return await update.message.reply_text(f"✅ Данные объединены ({info}).")
+    if not (fname.startswith("work_hours_log") and fname.endswith(".jsonl")):
+        return await update.message.reply_text("Не узнал файл. Нужен bot_state.json или work_hours_log.jsonl.")
     tmp = HOURS_LOG + ".incoming"
-    f = await doc.get_file()
-    await f.download_to_drive(tmp)
-    try:
-        with open(tmp, encoding="utf-8") as fh:
-            n = sum(1 for ln in fh if ln.strip() and json.loads(ln))
-    except Exception as e:
-        os.remove(tmp)
-        return await update.message.reply_text(f"Файл не похож на журнал часов: {e}")
-    if os.path.exists(HOURS_LOG):                    # то, что уже есть, не теряем
-        os.replace(HOURS_LOG, f"{HOURS_LOG}.before-restore-{int(time.time())}")
-    os.replace(tmp, HOURS_LOG)
-    data = _replay_log()
-    save_hours(data)
-    days = sum(len(v) for v in data.values())
-    await update.message.reply_text(f"✅ Часы восстановлены: записей в журнале {n}, дней с часами {days}.")
+    await (await doc.get_file()).download_to_drive(tmp)
+    text = _read_text(tmp)
+    os.remove(tmp)
+    if not any(_json(ln, {}) for ln in text.splitlines()):
+        return await update.message.reply_text("Файл не похож на журнал часов.")
+    info = apply_bundle({"files": {"work_hours_log.jsonl": text}})
+    schedule_backup()
+    await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-r"
+BOT_VERSION = "2026-12-14-t"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2168,6 +2341,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("mode", None)
         return await hours_open(update, ctx)
 
+    if text == BTN_PREPS:
+        return await open_preps(update, ctx)
+
     if text == BTN_NASTOYKI:
         ctx.user_data.pop("mode", None)
         return await open_section(update, ctx)
@@ -2180,6 +2356,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # ---------- учёт рабочих часов ----------
     if mode in ("wh_in", "wh_edit", "wh_edit_val"):
         return await hours_text(update, ctx, text)
+
+    if mode == "prep_vol":
+        return await on_prep_text(update, ctx, text)
 
     # ---------- раздел «Системное» ----------
     if mode in ("inf_search", "inf_vol", "inf_order"):
@@ -2324,11 +2503,11 @@ BTN_PREFIXES = [
     ("rev|view|", "📂 Открыл ревизию"), ("rev|delask|", "🗑 Хочет удалить ревизию"), ("rev|delyes|", "🗑 УДАЛИЛ ревизию"),
     ("amb|", "❓ Уточнил позицию"), ("wh|in", "⏱ Нажал «Ввести часы»"), ("wh|stat", "⏱ Смотрит статистику часов"),
     ("wh|edit", "⏱ Открыл правку дат"), ("wh|delyes", "🗑 Удалил день часов"), ("wh|", "⏱ Часы (кнопка)"),
-    ("card|", "🍸 Открыл коктейль"), ("list|", "🍸 Список коктейлей"), ("acc|", "🔔 Решение по доступу"),
+    ("prep|", "🥫 Заготовки (кнопка)"), ("card|", "🍸 Открыл коктейль"), ("list|", "🍸 Список коктейлей"), ("acc|", "🔔 Решение по доступу"),
 ]
 MODE_NAMES = {"rev": "✍️ Ввод в ревизию", "wh_in": "⏱ Ввод часов", "wh_edit": "⏱ Правка часов", "wh_edit_val": "⏱ Правка часов",
               "calc": "🧮 Расчёт", "inf_search": "🔎 Поиск настойки", "inf_vol": "🧪 Объём настойки",
-              "inf_order": "🧾 Заявка на настойки"}
+              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки"}
 _act_writes = {"n": 0}
 
 def log_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

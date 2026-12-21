@@ -1566,11 +1566,13 @@ def prep_parent(path: str) -> str:
 def prep_back_kb(path: str):
     return InlineKeyboardMarkup([[InlineKeyboardButton("← Назад", callback_data=f"prep|o|{prep_parent(path)}")]])
 
-def prep_kb(path: str, node: dict):
+def prep_kb(path: str, node: dict, uid: int = 0):
     rows = []
     for i, (n, c) in enumerate((node.get("items") or {}).items()):
         p = i if path == "-" else f"{path}.{i}"
         rows.append([InlineKeyboardButton(f"{c.get('emoji', '🥫')} {n}", callback_data=f"prep|o|{p}")])
+    if path == "-" and prep_can_stat(uid):
+        rows.append([InlineKeyboardButton("📊 Выработка за месяц", callback_data="prep|stat|-")])
     if path != "-":
         rows.append([InlineKeyboardButton("← Назад", callback_data=f"prep|o|{prep_parent(path)}")])
     return InlineKeyboardMarkup(rows)
@@ -1589,46 +1591,251 @@ def prep_text(name: str, node: dict, liters: float) -> str:
         lines += ["", "📋 Приготовление:", node["method"]]
     return "\n".join(lines)
 
+PREP_LOG = _data("prep_log.jsonl")     # журнал: кто и сколько литров сделал (только дописывается)
+
+def worker_key(uid: int):
+    return next((k for k, w in WORKERS.items() if w["id"] == uid), None)
+
+def prep_can_stat(uid: int) -> bool:
+    return uid in ADMIN_IDS or worker_key(uid) is not None
+
+def prep_label(path: str) -> str:
+    names, node, parts = [], {"items": PREPS}, ([] if path == "-" else path.split("."))
+    try:
+        for i in parts:
+            n = list(node["items"])[int(i)]
+            names.append(n)
+            node = node["items"][n]
+    except (KeyError, IndexError, ValueError):
+        return "?"
+    return ": ".join(names[-2:])
+
+def prep_log_add(entry: dict):
+    with open(PREP_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    schedule_backup()
+
+def prep_entries() -> list:
+    """Действующие записи (добавленные минус отменённые), по времени."""
+    adds, dels = {}, set()
+    for ln in _read_text(PREP_LOG).splitlines():
+        e = _json(ln, {})
+        if e.get("op") == "add" and e.get("id"):
+            adds[e["id"]] = e
+        elif e.get("op") == "del":
+            dels.add(e.get("id"))
+    return sorted((e for i, e in adds.items() if i not in dels), key=_hours_key)
+
+def prep_month_shift(ym: str, d: int) -> str:
+    y, m = int(ym[:4]), int(ym[5:])
+    m += d
+    return f"{y + (m - 1) // 12}-{(m - 1) % 12 + 1:02d}"
+
+def prep_stat_text(ym: str, uid: int, note: str = "") -> str:
+    import calendar
+    y, m = int(ym[:4]), int(ym[5:])
+    keys = list(WORKERS) if uid in ADMIN_IDS else [k for k in [worker_key(uid)] if k]
+    ents = [e for e in prep_entries() if e["ts"][6:10] + "-" + e["ts"][3:5] == ym]
+    last = calendar.monthrange(y, m)[1]
+    lines = [note] if note else []
+    lines += [f"📊 Выработка заготовок — {MONTHS_NOM[m - 1]} {y}", f"Период: 01.{m:02d} – {last}.{m:02d}", ""]
+    grand = 0.0
+    for k in keys:
+        mine = [e for e in ents if e["who"] == k]
+        by = {}
+        for e in mine:
+            by[e["prep"]] = by.get(e["prep"], 0) + e["liters"]
+        total = sum(by.values())
+        grand += total
+        lines.append(f"👤 {WORKERS[k]['name']} — {ru(round(total, 2))} л")
+        lines += [f"   • {p} — {ru(round(v, 2))} л" for p, v in sorted(by.items(), key=lambda x: -x[1])] or ["   пока ничего"]
+        lines.append("")
+    if len(keys) > 1:
+        lines.append(f"Всего: {ru(round(grand, 2))} л")
+    return "\n".join(lines).strip()
+
+def prep_stat_kb(ym: str, uid: int):
+    cur = now_local().strftime("%Y-%m")
+    nav = [InlineKeyboardButton("◀️", callback_data=f"prep|stat|{prep_month_shift(ym, -1)}")]
+    if ym < cur:
+        nav.append(InlineKeyboardButton("▶️", callback_data=f"prep|stat|{prep_month_shift(ym, 1)}"))
+    rows = [nav]
+    if uid in ADMIN_IDS:
+        rows.append([InlineKeyboardButton("📜 Все записи", callback_data=f"prep|log|{ym}")])
+    if worker_key(uid):
+        rows.append([InlineKeyboardButton("↩️ Отменить мою последнюю запись", callback_data=f"prep|undo|{ym}")])
+    rows.append([InlineKeyboardButton("← Назад", callback_data="prep|o|-")])
+    return InlineKeyboardMarkup(rows)
+
+def prep_comp_text(name: str, node: dict) -> str:
+    lines = [f"{node.get('emoji', '🥫')} {name}", ""]
+    ing = node.get("ingredients") or []
+    if ing:
+        lines += ["Состав:"] + [f"• {i['name']}" for i in ing] + [""]
+    lines.append("Раскладка пока не заполнена.")
+    if node.get("method"):
+        lines += ["", "📋 Приготовление:", node["method"]]
+    return "\n".join(lines)
+
 async def open_preps(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_preps()
     ctx.user_data.pop("mode", None)
     await update.message.reply_text("🥫 Заготовки. Выбери 👇" if PREPS else "Заготовок пока нет.",
-                                    reply_markup=prep_kb("-", {"items": PREPS}))
+                                    reply_markup=prep_kb("-", {"items": PREPS}, update.effective_user.id))
 
 async def on_prep_button(q, ctx, d: str):
     refresh_preps()
     ctx.user_data.pop("mode", None)
-    path = d.split("|", 2)[-1] if d.count("|") >= 2 else "-"
+    parts = d.split("|")
+    action, arg = (parts[1] if len(parts) > 1 else "o"), (parts[2] if len(parts) > 2 else "-")
+    uid = q.from_user.id
+    root = lambda: prep_kb("-", {"items": PREPS}, uid)
+
+    if action == "stat" or action == "log":
+        if not prep_can_stat(uid):
+            return await q.answer("Нет доступа", show_alert=True)
+        ym = now_local().strftime("%Y-%m") if arg == "-" else arg
+        if action == "stat":
+            return await q.edit_message_text(prep_stat_text(ym, uid), reply_markup=prep_stat_kb(ym, uid))
+        if uid not in ADMIN_IDS:
+            return await q.answer("Нет доступа", show_alert=True)
+        ents = [e for e in prep_entries() if e["ts"][6:10] + "-" + e["ts"][3:5] == ym]
+        lines = [f"📜 Все записи за {ym[5:]}.{ym[:4]}", ""] + [
+            f"{e['ts'][:5]} {e['ts'][11:16]} · {WORKERS.get(e['who'], {}).get('name', e['who'])} · {e['prep']} — {ru(e['liters'])} л"
+            for e in ents] or ["Записей нет."]
+        for i, ch in enumerate(chunk_lines(lines)):
+            await q.message.reply_text(ch, reply_markup=None)
+        return
+
+    if action in ("rec", "undo"):
+        who = worker_key(uid)
+        if not who:
+            return await q.answer("Записывать могут только Михаил и Тимофей", show_alert=True)
+        ts = now_local().strftime("%d.%m.%Y %H:%M:%S")
+        if action == "rec":
+            path, ml = arg, int(round(float(parts[3])))
+            name, node = prep_get(path)
+            if node is None or ml <= 0:
+                return await q.answer("Не получилось записать", show_alert=True)
+            rid = f"{uid}-{q.message.message_id}"
+            first = all(e["id"] != rid for e in prep_entries())
+            label, liters = prep_label(path), ml / 1000
+            if first and rid not in _read_text(PREP_LOG):
+                prep_log_add({"ts": ts, "op": "add", "id": rid, "who": who, "prep": label, "liters": liters})
+            try:
+                await q.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            return await q.message.reply_text(
+                f"✅ Записано: {label} — {ru(liters)} л ({WORKERS[who]['name']})",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("↩️ Отменить эту запись", callback_data=f"prep|undo1|{rid}")],
+                    [InlineKeyboardButton("📊 Выработка за месяц", callback_data="prep|stat|-")]]))
+        # undo: последняя своя запись за месяц arg
+        mine = [e for e in prep_entries() if e["who"] == who and e["ts"][6:10] + "-" + e["ts"][3:5] == arg]
+        if not mine:
+            return await q.answer("За этот месяц у тебя нет записей", show_alert=True)
+        e = mine[-1]
+        prep_log_add({"ts": ts, "op": "del", "id": e["id"], "by": who})
+        note = f"↩️ Отменено: {e['prep']} — {ru(e['liters'])} л ({e['ts'][:5]})"
+        return await q.edit_message_text(prep_stat_text(arg, uid, note), reply_markup=prep_stat_kb(arg, uid))
+    if action == "undo1":
+        who = worker_key(uid)
+        e = next((x for x in prep_entries() if x["id"] == arg and x["who"] == who), None)
+        if not e:
+            return await q.answer("Запись уже отменена", show_alert=True)
+        prep_log_add({"ts": now_local().strftime("%d.%m.%Y %H:%M:%S"), "op": "del", "id": arg, "by": who})
+        return await q.edit_message_text(f"↩️ Запись отменена: {e['prep']} — {ru(e['liters'])} л")
+
+    path = arg
     name, node = prep_get(path)
     if node is None:
-        return await q.edit_message_text("Такого пункта больше нет.", reply_markup=prep_kb("-", {"items": PREPS}))
+        return await q.edit_message_text("Такого пункта больше нет.", reply_markup=root())
     if node.get("items"):
         return await q.edit_message_text(f"{node.get('emoji', '🥫')} {name}. Выбери 👇" if path != "-" else "🥫 Заготовки. Выбери 👇",
-                                         reply_markup=prep_kb(path, node))
-    if not prep_ready(node):
-        ing = node.get("ingredients") or []
-        lines = [f"{node.get('emoji', '🥫')} {name}", ""]
-        if ing:
-            lines += ["Состав:"] + [f"• {i['name']}" for i in ing] + [""]
-        lines.append("Раскладка пока не заполнена.")
-        return await q.edit_message_text("\n".join(lines), reply_markup=prep_back_kb(path))
+                                         reply_markup=prep_kb(path, node, uid))
+    if not prep_ready(node) and not worker_key(uid):
+        return await q.edit_message_text(prep_comp_text(name, node), reply_markup=prep_back_kb(path))
     ctx.user_data["mode"] = "prep_vol"
     ctx.user_data["prep_path"] = path
-    await q.edit_message_text(f"{node.get('emoji', '🥫')} «{name}»\nКакой объём нужен? Например: 3 (литры) или 500 мл",
+    await q.edit_message_text(f"{node.get('emoji', '🥫')} «{name}»\nСколько литров делаешь? Например: 3 или 500 мл"
+                              + ("\nПокажу раскладку, потом можно записать выработку." if worker_key(uid) else ""),
                               reply_markup=prep_back_kb(path))
 
 async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     refresh_preps()
     path = ctx.user_data.get("prep_path", "-")
     name, node = prep_get(path)
-    if not node or not prep_ready(node):
+    uid = update.effective_user.id
+    if not node or (not prep_ready(node) and not worker_key(uid)):
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text("Выбери заготовку из списка 👇",
-                                               reply_markup=prep_kb("-", {"items": PREPS}))
+                                               reply_markup=prep_kb("-", {"items": PREPS}, uid))
     ml = parse_volume(text)
     if not ml or ml <= 0:
         return await update.message.reply_text("Не понял объём. Например: 3 или 500 мл")
-    await update.message.reply_text(prep_text(name, node, ml / 1000), reply_markup=prep_back_kb(path))
+    rows = []
+    if worker_key(uid):
+        rows.append([InlineKeyboardButton(f"✅ Записать: сделал {ru(ml / 1000)} л", callback_data=f"prep|rec|{path}|{int(round(ml))}")])
+    rows.append([InlineKeyboardButton("← Назад", callback_data=f"prep|o|{prep_parent(path)}")])
+    body = prep_text(name, node, ml / 1000) if prep_ready(node) else prep_comp_text(name, node)
+    await update.message.reply_text(body, reply_markup=InlineKeyboardMarkup(rows))
+
+# ---------- напоминания о заказах ----------
+# {день недели (0 = пн): (текст, крайний час)}. Шлём каждые 3 часа с 9:00, пока не наступил крайний час.
+
+REMINDERS = {
+    0: ("Не проеби заявки! Сегодня склад и пиво\n🍺 Пиво — до 13:00, 📦 склад — до 22:00", 22),
+    2: ("СКЛАД ЗАКАЖИ\n📦 До 22:00", 22),
+    4: ("Закажи пиво!!!!!!\n🍺 До 13:00", 13),
+}
+REM_START, REM_STEP = 9, 3
+REM_FILE = _data("reminders_state.json")
+_rem_task = None
+
+def rem_due(now: datetime):
+    """(текст, метка слота), если сейчас время напоминания, иначе None."""
+    r = REMINDERS.get(now.weekday())
+    if r and now.hour in range(REM_START, r[1], REM_STEP):
+        return r[0], f"{now.date().isoformat()}-{now.hour}"
+    return None
+
+def rem_recipients() -> list:
+    return sorted(ADMIN_IDS | STATIC_ALLOWED | load_allowed())
+
+async def rem_send(app, text: str, ids) -> int:
+    n = 0
+    for uid in ids:
+        try:
+            await app.bot.send_message(uid, f"⏰ {text}")
+            n += 1
+        except Exception as e:
+            print(f"[напоминание] не доставлено {uid}: {e}")
+        await asyncio.sleep(0.05)
+    return n
+
+async def reminder_loop(app):
+    while True:
+        try:
+            due = rem_due(now_local())
+            if due:
+                last = _json(_read_text(REM_FILE), {}).get("last")
+                if last != due[1]:
+                    _write(REM_FILE, json.dumps({"last": due[1]}))     # сначала метка — чтобы не продублировать после перезапуска
+                    await rem_send(app, due[0], rem_recipients())
+        except Exception as e:
+            print(f"[напоминание] ошибка: {e}")
+        await asyncio.sleep(30)
+
+async def remind_test_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    for text, _ in REMINDERS.values():
+        await rem_send(ctx.application, text, [update.effective_user.id])
+    await update.message.reply_text(f"Выше пример напоминаний. Получатели: {len(rem_recipients())} чел. "
+                                    f"Время — {WORK_TZ}, сейчас {now_local().strftime('%a %H:%M')}.")
 
 async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -1792,6 +1999,7 @@ STATE_FILES = {            # что входит в резервную копи�
     "section_access.json": lambda: SECTION_FILE,
     "revisions_deleted.json": lambda: _data("revisions_deleted.json"),
     "activity_log.jsonl": lambda: ACTIVITY_FILE,
+    "prep_log.jsonl": lambda: PREP_LOG,
 }
 
 def _read_text(path: str) -> str:
@@ -1883,6 +2091,9 @@ def apply_bundle(bundle: dict) -> str:
     for name in ("access.json", "section_access.json"):
         if not local[name] and files.get(name):
             _write(STATE_FILES[name](), files[name])
+    plog = _merge_lines(local["prep_log.jsonl"], files.get("prep_log.jsonl", ""), _hours_key)
+    if plog:
+        _write(PREP_LOG, plog)
     act = _merge_lines(local["activity_log.jsonl"], files.get("activity_log.jsonl", ""), lambda e: str(e.get("ts", "")))
     if act:
         _write(ACTIVITY_FILE, act)
@@ -1984,7 +2195,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-t"
+BOT_VERSION = "2026-12-14-u"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2021,6 +2232,8 @@ async def on_start_notice(app):
     global _APP
     _APP = app
     restored = await restore_from_telegram(app)
+    global _rem_task
+    _rem_task = asyncio.create_task(reminder_loop(app))
     try:
         days = sum(len(v) for v in load_hours().values())
     except Exception:
@@ -2748,6 +2961,7 @@ def main():
     app.add_handler(CommandHandler("merge", merge_cmd))
     app.add_handler(CommandHandler("products", products_cmd))
     app.add_handler(CommandHandler("activity", activity_cmd))
+    app.add_handler(CommandHandler("remind_test", remind_test_cmd))
     app.add_handler(CommandHandler("lockall", lockall_cmd))
     app.add_handler(CommandHandler("hours_backup", hours_backup_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL, restore_doc))

@@ -637,9 +637,9 @@ async def send_report(ctx, sess, sid: str):
 
 BTN_COCKTAILS = "🍹 Коктейли"
 BTN_CALC = "🧮 Калькулятор премиксов"
+BTN_PREPS = "🥫 Заготовки"
 BTN_REV = "💀 Ревизия"
 BTN_HOURS = "⏱ Учёт рабочих часов"
-BTN_PREPS = "🥫 Заготовки"
 BTN_NASTOYKI = "⚙️ Системное"
 
 def main_reply_kb():
@@ -1717,8 +1717,8 @@ async def on_prep_button(q, ctx, d: str):
         if action == "rec":
             path, ml = arg, int(round(float(parts[3])))
             name, node = prep_get(path)
-            if node is None or ml <= 0:
-                return await q.answer("Не получилось записать", show_alert=True)
+            if node is None or ml <= 0 or not node.get("track"):
+                return await q.answer("Эту заготовку не записываем", show_alert=True)
             rid = f"{uid}-{q.message.message_id}"
             first = all(e["id"] != rid for e in prep_entries())
             label, liters = prep_label(path), ml / 1000
@@ -1756,12 +1756,12 @@ async def on_prep_button(q, ctx, d: str):
     if node.get("items"):
         return await q.edit_message_text(f"{node.get('emoji', '🥫')} {name}. Выбери 👇" if path != "-" else "🥫 Заготовки. Выбери 👇",
                                          reply_markup=prep_kb(path, node, uid))
-    if not prep_ready(node) and not worker_key(uid):
+    if not prep_ready(node) and not (worker_key(uid) and node.get("track")):
         return await q.edit_message_text(prep_comp_text(name, node), reply_markup=prep_back_kb(path))
     ctx.user_data["mode"] = "prep_vol"
     ctx.user_data["prep_path"] = path
     await q.edit_message_text(f"{node.get('emoji', '🥫')} «{name}»\nСколько литров делаешь? Например: 3 или 500 мл"
-                              + ("\nПокажу раскладку, потом можно записать выработку." if worker_key(uid) else ""),
+                              + ("\nПокажу раскладку, потом можно записать выработку." if worker_key(uid) and node.get("track") else ""),
                               reply_markup=prep_back_kb(path))
 
 async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
@@ -1769,7 +1769,7 @@ async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str
     path = ctx.user_data.get("prep_path", "-")
     name, node = prep_get(path)
     uid = update.effective_user.id
-    if not node or (not prep_ready(node) and not worker_key(uid)):
+    if not node or (not prep_ready(node) and not (worker_key(uid) and node.get("track"))):
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text("Выбери заготовку из списка 👇",
                                                reply_markup=prep_kb("-", {"items": PREPS}, uid))
@@ -1777,7 +1777,7 @@ async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str
     if not ml or ml <= 0:
         return await update.message.reply_text("Не понял объём. Например: 3 или 500 мл")
     rows = []
-    if worker_key(uid):
+    if worker_key(uid) and node.get("track"):
         rows.append([InlineKeyboardButton(f"✅ Записать: сделал {ru(ml / 1000)} л", callback_data=f"prep|rec|{path}|{int(round(ml))}")])
     rows.append([InlineKeyboardButton("← Назад", callback_data=f"prep|o|{prep_parent(path)}")])
     body = prep_text(name, node, ml / 1000) if prep_ready(node) else prep_comp_text(name, node)
@@ -1805,16 +1805,42 @@ def rem_due(now: datetime):
 def rem_recipients() -> list:
     return sorted(ADMIN_IDS | STATIC_ALLOWED | load_allowed())
 
-async def rem_send(app, text: str, ids) -> int:
+async def rem_send(app, text: str, ids, prefix: str = "⏰ ") -> int:
     n = 0
     for uid in ids:
         try:
-            await app.bot.send_message(uid, f"⏰ {text}")
+            await app.bot.send_message(uid, f"{prefix}{text}")
             n += 1
         except Exception as e:
             print(f"[напоминание] не доставлено {uid}: {e}")
         await asyncio.sleep(0.05)
     return n
+
+SEED_PREP_LOG = [   # разово добавленная выработка; повторно не добавляется (проверка по id)
+    ("seed-1", "mikhail", "Основа для морса: Клюква", 2),
+    ("seed-2", "mikhail", "Основа для морса: Чёрная смородина", 2),
+    ("seed-3", "mikhail", "Основа для морса: Малина", 2),
+    ("seed-4", "tim", "Основа для морса: Клюква", 2),
+]
+
+def seed_prep_log():
+    have = _read_text(PREP_LOG)
+    for rid, who, prep, liters in SEED_PREP_LOG:
+        if f'"{rid}"' not in have:
+            prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
+
+VERSION_FILE = _data("notified_version.json")
+UPDATE_NOTE = "14/**"
+
+async def notify_update(app):
+    """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
+    if _json(_read_text(VERSION_FILE), {}).get("version") == BOT_VERSION:
+        return
+    _write(VERSION_FILE, json.dumps({"version": BOT_VERSION}))       # метку — до отправки, чтобы не слать дважды
+    schedule_backup()
+    n = await rem_send(app, f"Бот обновился.\n{UPDATE_NOTE}\n\nНажми /start, чтобы обновить меню",
+                       rem_recipients(), prefix="🔄 ")
+    print(f"[обновление] сообщение отправлено: {n}")
 
 async def reminder_loop(app):
     while True:
@@ -1892,7 +1918,7 @@ except Exception:
 
 WORKERS = {
     "mikhail": {"name": "Михаил", "id": 673200483},
-    "tim": {"name": "Тим", "id": 333805129},      # админ
+    "tim": {"name": "Тимофей", "id": 333805129},      # админ
 }
 ACTIVITY_FILE = _data("activity_log.jsonl")
 HOURS_FILE = _data("work_hours.json")
@@ -2000,6 +2026,7 @@ STATE_FILES = {            # что входит в резервную копи�
     "revisions_deleted.json": lambda: _data("revisions_deleted.json"),
     "activity_log.jsonl": lambda: ACTIVITY_FILE,
     "prep_log.jsonl": lambda: PREP_LOG,
+    "notified_version.json": lambda: VERSION_FILE,
 }
 
 def _read_text(path: str) -> str:
@@ -2088,7 +2115,7 @@ def apply_bundle(bundle: dict) -> str:
                                     ensure_ascii=False, indent=2))
 
     # доступы: из копии только если на диске их нет (чтобы не вернуть удалённых)
-    for name in ("access.json", "section_access.json"):
+    for name in ("access.json", "section_access.json", "notified_version.json"):
         if not local[name] and files.get(name):
             _write(STATE_FILES[name](), files[name])
     plog = _merge_lines(local["prep_log.jsonl"], files.get("prep_log.jsonl", ""), _hours_key)
@@ -2195,7 +2222,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-u"
+BOT_VERSION = "2026-12-14-w"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2233,6 +2260,8 @@ async def on_start_notice(app):
     _APP = app
     restored = await restore_from_telegram(app)
     global _rem_task
+    seed_prep_log()
+    asyncio.create_task(notify_update(app))
     _rem_task = asyncio.create_task(reminder_loop(app))
     try:
         days = sum(len(v) for v in load_hours().values())

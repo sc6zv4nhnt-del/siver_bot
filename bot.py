@@ -2,12 +2,15 @@ import asyncio, calendar, csv, difflib, functools, hashlib, hmac, io, json, os, 
 from telegram.error import NetworkError, TimedOut
 from telegram.ext import ApplicationHandlerStop, TypeHandler
 from datetime import datetime, timedelta, timezone
+from telegram import WebAppInfo
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                       ReplyKeyboardMarkup, KeyboardButton)
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           MessageHandler, filters, ContextTypes)
 
 COCKTAILS_FILE = "cocktails.json"
+_ov_apply = lambda d, kind: d     # подменяется ниже: правки админов поверх файла
+_ov_mtime = lambda: 0.0
 COCKTAILS = {}
 _cocktails_mtime = 0.0
 _cocktails_error = None
@@ -17,7 +20,7 @@ def refresh_cocktails():
     Возвращает текст ошибки (или None). При ошибке остаётся прошлая версия."""
     global COCKTAILS, _cocktails_mtime, _cocktails_error
     try:
-        mtime = os.path.getmtime(COCKTAILS_FILE)
+        mtime = os.path.getmtime(COCKTAILS_FILE) + _ov_mtime()
     except OSError as e:
         return str(e)
     if mtime == _cocktails_mtime:
@@ -28,7 +31,7 @@ def refresh_cocktails():
             data = json.load(f)
         if not isinstance(data, dict):
             raise ValueError("в корне файла должен быть объект { ... }")
-        COCKTAILS = data
+        COCKTAILS = _ov_apply(data, "cock")
         _cocktails_error = None
     except Exception as e:
         _cocktails_error = str(e)
@@ -637,10 +640,12 @@ async def send_report(ctx, sess, sid: str):
 
 BTN_COCKTAILS = "🍹 Коктейли"
 BTN_CALC = "🧮 Калькулятор премиксов"
-BTN_PREPS = "🥫 Заготовки"
 BTN_REV = "💀 Ревизия"
 BTN_HOURS = "⏱ Учёт рабочих часов"
+BTN_PREPS = "🥫 Заготовки"
 BTN_NASTOYKI = "⚙️ Системное"
+
+MINIAPP_URL = os.environ.get("MINIAPP_URL", "")      # адрес мини-приложения (GitHub Pages)
 
 def main_reply_kb():
     return ReplyKeyboardMarkup(
@@ -651,7 +656,7 @@ def main_reply_kb():
             [KeyboardButton(BTN_HOURS)],
             [KeyboardButton(BTN_PREPS)],
             [KeyboardButton(BTN_NASTOYKI)],
-        ],
+        ] + ([[KeyboardButton("📱 Приложение", web_app=WebAppInfo(MINIAPP_URL))]] if MINIAPP_URL else []),
         resize_keyboard=True,
         is_persistent=True,
     )
@@ -713,7 +718,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if err:
         await update.message.reply_text(
             f"Ошибка в cocktails.json:\n{err}\n\nИспользую прошлую версию рецептов.")
-    await update.message.reply_text("Хэлоу", reply_markup=main_reply_kb())
+    await update.message.reply_text("👇", reply_markup=main_reply_kb())
     await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
 
 async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -736,6 +741,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if d == "noop":
         return
+
+    if d.startswith("ed|"):
+        return await on_edit_button(q, ctx, d)
 
     if d.startswith("prep|"):
         return await on_prep_button(q, ctx, d)
@@ -762,6 +770,17 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("Этого коктейля больше нет в списке.",
                                       reply_markup=back_kb("card"))
             return
+        if COCKTAILS[name].get("photo"):
+            try:
+                await q.message.reply_photo(COCKTAILS[name]["photo"])
+                await q.message.reply_text(serving_text(name), reply_markup=back_kb("card"))
+                try:
+                    await q.message.delete()
+                except Exception:
+                    pass
+                return
+            except Exception as e:
+                print(f"[фото] не отправилось у «{name}»: {e}")
         await q.edit_message_text(serving_text(name), reply_markup=back_kb("card"))
 
     elif d.startswith("calc|"):
@@ -1270,7 +1289,7 @@ INF_PAGE = 8
 def refresh_infusions():
     global INFUSIONS, _inf_mtime, _inf_error
     try:
-        mtime = os.path.getmtime(INFUSIONS_FILE)
+        mtime = os.path.getmtime(INFUSIONS_FILE) + _ov_mtime()
     except OSError as e:
         return str(e)
     if mtime == _inf_mtime:
@@ -1281,13 +1300,247 @@ def refresh_infusions():
             data = json.load(f)
         if not isinstance(data, dict):
             raise ValueError("в корне файла должен быть объект { ... }")
-        INFUSIONS = data
+        INFUSIONS = _ov_apply(data, "inf")
         _inf_error = None
     except Exception as e:
         _inf_error = str(e)
         print(f"[настойки] ошибка в {INFUSIONS_FILE}: {e}")
     return _inf_error
 
+refresh_infusions()
+
+# ---------- редактор рецептур (админы): настойки и коктейли ----------
+# Правки хранятся в DATA_DIR/recipe_edits.json поверх infusions.json / cocktails.json:
+# файлы из репозитория остаются как есть, правки переживают пересборку и входят в резервную копию.
+
+from html import escape as _hesc
+EDITS_FILE = _data("recipe_edits.json")
+ED_SEP = re.compile(r"\s+[—–-]\s+")
+ED_HEAD = {"название": "name", "эмодзи": "emoji", "объём, л": "vol", "объем, л": "vol", "база, мл": "vol",
+           "состав": "ing", "премикс": "ing", "порция": "serv", "заметка": "note",
+           "приготовление": "method", "подача": "method"}
+
+def _ov_load() -> dict:
+    try:
+        with open(EDITS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _ov_apply(data: dict, kind: str) -> dict:
+    ov = _ov_load().get(kind, {})
+    out = {k: v for k, v in data.items() if k not in set(ov.get("del", []))}
+    out.update(ov.get("set", {}))
+    return out
+
+def _ov_mtime() -> float:
+    try:
+        return os.path.getmtime(EDITS_FILE)
+    except OSError:
+        return 0.0
+
+def ed_base(kind: str) -> dict:
+    try:
+        with open(INFUSIONS_FILE if kind == "inf" else COCKTAILS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def ed_cur(kind: str) -> dict:
+    refresh_infusions() if kind == "inf" else refresh_cocktails()
+    return INFUSIONS if kind == "inf" else COCKTAILS
+
+def ed_save(kind: str, orig, name: str, recipe):
+    """recipe=None — удалить. orig — прежнее название (при переименовании)."""
+    global _inf_mtime, _cocktails_mtime
+    allov = _ov_load()
+    ov = allov.setdefault(kind, {})
+    st, dl, base = ov.setdefault("set", {}), set(ov.get("del", [])), ed_base(kind)
+    for old in {orig, name} - {None}:
+        if recipe is None or old != name:
+            st.pop(old, None)
+            if old in base:
+                dl.add(old)
+    if recipe is not None:
+        st[name] = recipe
+        dl.discard(name)
+    ov["del"] = sorted(dl)
+    tmp = EDITS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(allov, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, EDITS_FILE)
+    _inf_mtime = _cocktails_mtime = 0.0
+    schedule_backup()
+
+def _num(x) -> str:
+    return ("%g" % float(x)).replace(".", ",")
+
+def ed_to_text(kind: str, name: str, c: dict) -> str:
+    inf = kind == "inf"
+    L = [f"Название: {name}", f"Эмодзи: {c.get('emoji', '')}",
+         f"Объём, л: {_num(c.get('base_l', 1))}" if inf else f"База, мл: {_num(c.get('base_ml', 1000))}",
+         "Состав:" if inf else "Премикс:"]
+    L += [f"{i['name']} — {_num(i['amount'])} {i.get('unit', '')}".rstrip() for i in c.get("ingredients", [])]
+    if not inf:
+        L += ["Порция:"] + [f"{i['name']} — {i['amount']}" for i in c.get("serving", [])]
+    L += ["Заметка:"] + ([c["note"]] if c.get("note") else [])
+    L += ["Приготовление:" if inf else "Подача:"] + ([c["method"]] if c.get("method") else [])
+    return "\n".join(L)
+
+def ed_parse(kind: str, text: str, old: dict):
+    inf, sec, parts, errs = kind == "inf", None, {}, []
+    for line in text.splitlines():
+        m = re.match(r"^\s*([^:\n]{1,20}):\s*(.*)$", line)
+        if m and m.group(1).strip().lower() in ED_HEAD:
+            sec = ED_HEAD[m.group(1).strip().lower()]
+            parts.setdefault(sec, [])
+            line = m.group(2)
+        if sec and line.strip():
+            parts[sec].append(line.strip())
+    name = " ".join(parts.get("name", [])).strip()
+    if not name:
+        errs.append("нет строки «Название: …»")
+    try:
+        vol = float(" ".join(parts.get("vol", [])).replace(",", ".").split()[0])
+        assert vol > 0
+    except Exception:
+        errs.append("не понял «Объём, л» (число больше нуля)" if inf else "не понял «База, мл» (число больше нуля)")
+        vol = 1
+    ings = []
+    for ln in parts.get("ing", []):
+        m = re.match(r"^(.+?)\s+[—–-]\s+(\d+(?:[.,]\d+)?)\s*(\S+)?$", ln)
+        if m:
+            ings.append({"name": m.group(1).strip(), "amount": float(m.group(2).replace(",", ".")), "unit": m.group(3) or "мл"})
+        else:
+            errs.append(f"состав: «{ln}» — нужен вид «Название — 100 мл»")
+    if not ings:
+        errs.append("пустой состав")
+    r = dict(old)
+    r["emoji"] = " ".join(parts.get("emoji", [])) or old.get("emoji", "🧪" if inf else "🍹")
+    r["base_l" if inf else "base_ml"] = int(vol) if vol == int(vol) else vol
+    r["ingredients"] = [{**i, "amount": int(i["amount"]) if i["amount"] == int(i["amount"]) else i["amount"]} for i in ings]
+    if not inf:
+        serv = []
+        for ln in parts.get("serv", []):
+            p = ED_SEP.split(ln, maxsplit=1)
+            if len(p) == 2:
+                serv.append({"name": p[0].strip(), "amount": p[1].strip()})
+            else:
+                errs.append(f"порция: «{ln}» — нужен вид «Название — 25»")
+        r["serving"] = serv
+    for key, sec_name in (("note", "note"), ("method", "method")):
+        v = "\n".join(parts.get(sec_name, [])).strip()
+        r.pop(key, None) if not v else r.__setitem__(key, v)
+    return name, r, errs
+
+def ed_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS
+
+ED_NAMES = {"inf": "🧪 Настойки", "cock": "🍸 Коктейли"}
+
+def ed_home_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(ED_NAMES["inf"], callback_data="ed|k|inf"), InlineKeyboardButton(ED_NAMES["cock"], callback_data="ed|k|cock")],
+        [InlineKeyboardButton("📤 Выгрузить файлы рецептур", callback_data="ed|x")],
+        [InlineKeyboardButton("← Назад", callback_data="inf|menu")]])
+
+async def on_edit_button(q, ctx, d: str):
+    if not ed_admin(q.from_user.id):
+        return await q.answer("Редактировать могут только админы", show_alert=True)
+    ctx.user_data.pop("mode", None)
+    p = d.split("|")
+    act, kind = p[1], (p[2] if len(p) > 2 else "")
+    if act == "home":
+        return await q.edit_message_text("✏️ Редактор рецептур. Что правим?", reply_markup=ed_home_kb())
+    if act == "x":
+        for kd, fn in (("inf", "infusions.json"), ("cock", "cocktails.json")):
+            data = io.BytesIO(json.dumps(ed_cur(kd), ensure_ascii=False, indent=2).encode("utf-8"))
+            await q.message.reply_document(data, filename=fn)
+        return await q.message.reply_text("Это актуальные файлы с учётом правок. Для мини-приложения cocktails.json можно загрузить на GitHub.")
+    cur = ed_cur(kind)
+    names = list(cur)
+    if act == "k":
+        rows = [[InlineKeyboardButton(f"{cur[n].get('emoji', '')} {n}".strip(), callback_data=f"ed|i|{kind}|{i}")] for i, n in enumerate(names)]
+        rows += [[InlineKeyboardButton("➕ Новая", callback_data=f"ed|n|{kind}")], [InlineKeyboardButton("← Назад", callback_data="ed|home")]]
+        return await q.edit_message_text(f"{ED_NAMES[kind]}: выбери рецепт", reply_markup=InlineKeyboardMarkup(rows))
+    if act == "n":
+        tpl = ("Название: \nЭмодзи: 🧪\nОбъём, л: 1\nСостав:\nВодка Lab40 — 700 мл\nЗаметка:\nПриготовление:" if kind == "inf" else
+               "Название: \nЭмодзи: 🍹\nБаза, мл: 1000\nПремикс:\nДжин — 400 мл\nПорция:\nДжин — 40\nЗаметка:\nПодача:")
+        ctx.user_data.update(mode="ed_text", ed={"kind": kind, "orig": None})
+        await q.message.reply_text(f"Скопируй шаблон, заполни и пришли одним сообщением:\n\n<pre>{_hesc(tpl)}</pre>", parse_mode="HTML")
+        return
+    try:
+        name = names[int(p[3])]
+    except (IndexError, ValueError):
+        return await q.edit_message_text("Такого рецепта уже нет.", reply_markup=ed_home_kb())
+    if act == "i":
+        rows = [[InlineKeyboardButton("✏️ Изменить", callback_data=f"ed|e|{kind}|{p[3]}"),
+                 InlineKeyboardButton("🗑 Удалить", callback_data=f"ed|d|{kind}|{p[3]}")]]
+        has = bool(cur[name].get("photo"))
+        if kind == "cock":
+            rows.append([InlineKeyboardButton("📷 " + ("Заменить фото" if has else "Добавить фото"), callback_data=f"ed|ph|{kind}|{p[3]}")]
+                        + ([InlineKeyboardButton("🗑 Убрать фото", callback_data=f"ed|phd|{kind}|{p[3]}")] if has else []))
+        rows.append([InlineKeyboardButton("← К списку", callback_data=f"ed|k|{kind}")])
+        tail = f"\n📷 Фото: {'есть' if has else 'нет'}" if kind == "cock" else ""
+        return await q.edit_message_text(f"<pre>{_hesc(ed_to_text(kind, name, cur[name]))}</pre>{tail}", parse_mode="HTML",
+                                         reply_markup=InlineKeyboardMarkup(rows))
+    if act == "ph":
+        ctx.user_data.update(mode="ed_photo", ed={"kind": kind, "orig": name})
+        return await q.message.reply_text(f"📷 Пришли фото для «{name}» (как фото, не как файл).")
+    if act == "phd":
+        rec = dict(cur[name])
+        rec.pop("photo", None)
+        ed_save(kind, name, name, rec)
+        return await q.edit_message_text(f"Фото у «{name}» убрано.", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("← К списку", callback_data=f"ed|k|{kind}")]]))
+    if act == "e":
+        ctx.user_data.update(mode="ed_text", ed={"kind": kind, "orig": name})
+        return await q.message.reply_text("Скопируй рецепт выше, исправь и пришли одним сообщением. Название можно менять.")
+    if act == "d":
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("Да, удалить", callback_data=f"ed|dy|{kind}|{p[3]}"),
+                                    InlineKeyboardButton("Отмена", callback_data=f"ed|i|{kind}|{p[3]}")]])
+        return await q.edit_message_text(f"Удалить «{name}»?", reply_markup=kb)
+    if act == "dy":
+        ed_save(kind, name, name, None)
+        return await q.edit_message_text(f"🗑 «{name}» удалён.", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("← К списку", callback_data=f"ed|k|{kind}")]]))
+
+async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    st = ctx.user_data.get("ed") or {}
+    if ctx.user_data.get("mode") != "ed_photo" or not ed_admin(update.effective_user.id):
+        return
+    if not msg.photo:
+        return await msg.reply_text("Пришли именно фото (со сжатием), а не файл.")
+    name, cur = st.get("orig"), ed_cur("cock")
+    if name not in cur:
+        ctx.user_data.pop("mode", None)
+        return await msg.reply_text("Такого коктейля уже нет.")
+    ed_save("cock", name, name, {**cur[name], "photo": msg.photo[-1].file_id})
+    ctx.user_data.pop("mode", None)
+    await msg.reply_text(f"✅ Фото для «{name}» сохранено. Теперь оно показывается в карточке коктейля.")
+
+async def on_edit_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    if not ed_admin(update.effective_user.id):
+        ctx.user_data.pop("mode", None)
+        return
+    st = ctx.user_data.get("ed") or {}
+    kind, orig = st.get("kind", "inf"), st.get("orig")
+    cur = ed_cur(kind)
+    name, rec, errs = ed_parse(kind, text, cur.get(orig, {}) if orig else {})
+    if name and name != orig and name in cur:
+        errs.append(f"«{name}» уже есть")
+    if errs:
+        return await update.message.reply_text("❌ Не сохранил:\n" + "\n".join(f"• {e}" for e in errs) + "\n\nИсправь и пришли ещё раз.")
+    ed_save(kind, orig, name, rec)
+    ctx.user_data.pop("mode", None)
+    await update.message.reply_text(f"✅ Сохранено.\n\n<pre>{_hesc(ed_to_text(kind, name, ed_cur(kind)[name]))}</pre>",
+                                    parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+                                        [[InlineKeyboardButton("← К списку", callback_data=f"ed|k|{kind}")]]))
+
+_cocktails_mtime = _inf_mtime = 0.0      # перечитать уже с учётом правок
+refresh_cocktails()
 refresh_infusions()
 
 def inf_id(name: str) -> str:
@@ -1449,17 +1702,20 @@ def order_text(text: str) -> str:
         out += [""] + notes
     return "\n".join(out)
 
-INF_HINT = "Выбери настойку из списка или напиши название для поиска"
+INF_HINT = "Выбери настойку из списка или напиши название для поиска 👇"
 
-def section_kb():
-    return InlineKeyboardMarkup([
+def section_kb(uid: int = 0):
+    rows = [
         [InlineKeyboardButton("🧪 Настойки", callback_data="inf|page|0")],
         [InlineKeyboardButton(BTN_ORDER_TEXT, callback_data="inf|order")],
-    ])
+    ]
+    if uid in ADMIN_IDS:
+        rows.append([InlineKeyboardButton("✏️ Редактор рецептур", callback_data="ed|home")])
+    return InlineKeyboardMarkup(rows)
 
 async def show_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("mode", None)
-    await update.message.reply_text("⚙️ Системное. Выбери действие:", reply_markup=section_kb())
+    await update.message.reply_text("⚙️ Системное. Выбери действие:", reply_markup=section_kb(update.effective_user.id))
 
 async def on_infusion_button(q, ctx, d: str):
     refresh_infusions()
@@ -1467,7 +1723,7 @@ async def on_infusion_button(q, ctx, d: str):
     action = parts[1] if len(parts) > 1 else ""
     if action == "menu":
         ctx.user_data.pop("mode", None)
-        return await q.edit_message_text("⚙️ Системное. Выбери действие:", reply_markup=section_kb())
+        return await q.edit_message_text("⚙️ Системное. Выбери действие:", reply_markup=section_kb(q.from_user.id))
     if action == "order":
         ctx.user_data["mode"] = "inf_order"
         return await q.edit_message_text(ORDER_HINT, reply_markup=InlineKeyboardMarkup(
@@ -1506,7 +1762,7 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
         if not name or name not in INFUSIONS:
             ctx.user_data["mode"] = "inf_search"
             return await update.message.reply_text(
-                "Выбери настойку из списка", reply_markup=inf_kb(list(INFUSIONS), 0))
+                "Выбери настойку из списка 👇", reply_markup=inf_kb(list(INFUSIONS), 0))
         ml = parse_volume(text)
         if not ml or ml <= 0:
             return await update.message.reply_text("Не понял объём. Например: 3 или 500 мл")
@@ -1522,7 +1778,7 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
             "Ничего не нашёл. Попробуй другое слово или открой весь список.",
             reply_markup=inf_kb(list(INFUSIONS), 0))
     await update.message.reply_text(
-        f"Найдено: {len(found)}. Выбери" if len(found) > 1 else "Нашёл",
+        f"Найдено: {len(found)}. Выбери 👇" if len(found) > 1 else "Нашёл 👇",
         reply_markup=inf_kb(found, paged=False))
 
 # ---------- заготовки (сироп, основы для морса) ----------
@@ -1682,7 +1938,7 @@ def prep_comp_text(name: str, node: dict) -> str:
 async def open_preps(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_preps()
     ctx.user_data.pop("mode", None)
-    await update.message.reply_text("🥫 Заготовки. Выбери" if PREPS else "Заготовок пока нет.",
+    await update.message.reply_text("🥫 Заготовки. Выбери 👇" if PREPS else "Заготовок пока нет.",
                                     reply_markup=prep_kb("-", {"items": PREPS}, update.effective_user.id))
 
 async def on_prep_button(q, ctx, d: str):
@@ -1754,7 +2010,7 @@ async def on_prep_button(q, ctx, d: str):
     if node is None:
         return await q.edit_message_text("Такого пункта больше нет.", reply_markup=root())
     if node.get("items"):
-        return await q.edit_message_text(f"{node.get('emoji', '🥫')} {name}. Выбери" if path != "-" else "🥫 Заготовки. Выбери",
+        return await q.edit_message_text(f"{node.get('emoji', '🥫')} {name}. Выбери 👇" if path != "-" else "🥫 Заготовки. Выбери 👇",
                                          reply_markup=prep_kb(path, node, uid))
     if not prep_ready(node) and not (worker_key(uid) and node.get("track")):
         return await q.edit_message_text(prep_comp_text(name, node), reply_markup=prep_back_kb(path))
@@ -1771,7 +2027,7 @@ async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str
     uid = update.effective_user.id
     if not node or (not prep_ready(node) and not (worker_key(uid) and node.get("track"))):
         ctx.user_data.pop("mode", None)
-        return await update.message.reply_text("Выбери заготовку из списка",
+        return await update.message.reply_text("Выбери заготовку из списка 👇",
                                                reply_markup=prep_kb("-", {"items": PREPS}, uid))
     ml = parse_volume(text)
     if not ml or ml <= 0:
@@ -1830,7 +2086,7 @@ def seed_prep_log():
             prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
 
 VERSION_FILE = _data("notified_version.json")
-UPDATE_NOTE = ""
+UPDATE_NOTE = "Новое: у коктейлей появились фото, админы добавляют их в «⚙️ Системное» → «✏️ Редактор рецептур»."
 
 async def notify_update(app):
     """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
@@ -1838,9 +2094,53 @@ async def notify_update(app):
         return
     _write(VERSION_FILE, json.dumps({"version": BOT_VERSION}))       # метку — до отправки, чтобы не слать дважды
     schedule_backup()
-    n = await rem_send(app, f"Бот обновился.\n{UPDATE_NOTE}\n\nНажми /start, чтобы обновить меню",
+    n = await rem_send(app, f"Бот обновился.\n{UPDATE_NOTE}\n\nНажми /start, чтобы обновить меню.",
                        rem_recipients(), prefix="🔄 ")
     print(f"[обновление] сообщение отправлено: {n}")
+
+async def on_webapp_data(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Команды из мини-приложения (см. miniapp/index.html). Все проверки — здесь, на стороне бота."""
+    uid, msg = update.effective_user.id, update.effective_message
+    d = _json(msg.web_app_data.data, {})
+    a, reply = d.get("a"), msg.reply_text
+    try:
+        if a == "order":
+            if not section_open(uid):
+                return await reply("🔒 Калькулятор заявок закрыт. Открой «⚙️ Системное» и введи пароль.")
+            for ch in chunk_lines(order_text(str(d.get("t", ""))).split("\n")):
+                await reply(ch)
+        elif a == "stat":
+            if not prep_can_stat(uid):
+                return await reply("Выработка доступна только Михаилу, Тимофею и админам.")
+            ym = now_local().strftime("%Y-%m")
+            await reply(prep_stat_text(ym, uid), reply_markup=prep_stat_kb(ym, uid))
+        elif a == "rec":
+            who, liters = worker_key(uid), float(d.get("l") or 0)
+            name, node = prep_get(str(d.get("p", "")))
+            if not who or node is None or not node.get("track") or not 0 < liters <= 1000:
+                return await reply("Не записал: проверь заготовку и объём (записывают только Михаил и Тимофей, только основы для морса).")
+            rid = f"{uid}-app-{int(time.time())}"
+            label = prep_label(str(d["p"]))
+            prep_log_add({"ts": now_local().strftime("%d.%m.%Y %H:%M:%S"), "op": "add", "id": rid,
+                          "who": who, "prep": label, "liters": round(liters, 3)})
+            await reply(f"✅ Записано: {label} — {ru(liters)} л ({WORKERS[who]['name']})", reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("↩️ Отменить эту запись", callback_data=f"prep|undo1|{rid}")]]))
+        elif a == "hours":
+            key, h = worker_key(uid), float(d.get("h") or 0)
+            if not key:
+                return await reply("Часы записывают только Михаил и Тимофей.")
+            if not 0 < h <= 24:
+                return await reply("Не понял часы: нужно число от 0 до 24.")
+            now = now_local()
+            date_iso = effective_date(now).isoformat()
+            cur = load_hours().get(key, {}).get(date_iso, {}).get("hours")
+            if cur:
+                return await reply(f"На {_fmt_date(date_iso)} уже записано {ru(cur)} ч. Изменить можно в «⏱ Учёт часов».")
+            set_hours(key, uid, date_iso, h, "set", f"app:{h}")
+            await reply(_saved_text(key, date_iso, h, now))
+    except Exception as e:
+        print(f"[приложение] ошибка {a}: {e}")
+        await reply("Что-то пошло не так, попробуй ещё раз.")
 
 async def reminder_loop(app):
     while True:
@@ -2027,6 +2327,7 @@ STATE_FILES = {            # что входит в резервную копи�
     "activity_log.jsonl": lambda: ACTIVITY_FILE,
     "prep_log.jsonl": lambda: PREP_LOG,
     "notified_version.json": lambda: VERSION_FILE,
+    "recipe_edits.json": lambda: EDITS_FILE,
 }
 
 def _read_text(path: str) -> str:
@@ -2115,7 +2416,7 @@ def apply_bundle(bundle: dict) -> str:
                                     ensure_ascii=False, indent=2))
 
     # доступы: из копии только если на диске их нет (чтобы не вернуть удалённых)
-    for name in ("access.json", "section_access.json", "notified_version.json"):
+    for name in ("access.json", "section_access.json", "notified_version.json", "recipe_edits.json"):
         if not local[name] and files.get(name):
             _write(STATE_FILES[name](), files[name])
     plog = _merge_lines(local["prep_log.jsonl"], files.get("prep_log.jsonl", ""), _hours_key)
@@ -2222,7 +2523,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-w"
+BOT_VERSION = "2026-12-14-z"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2599,6 +2900,12 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if mode in ("wh_in", "wh_edit", "wh_edit_val"):
         return await hours_text(update, ctx, text)
 
+    if mode == "ed_photo":
+        return await update.message.reply_text("Жду фото 📷 (или нажми любую кнопку меню, чтобы отменить).")
+
+    if mode == "ed_text":
+        return await on_edit_text(update, ctx, text)
+
     if mode == "prep_vol":
         return await on_prep_text(update, ctx, text)
 
@@ -2696,7 +3003,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not name or name not in COCKTAILS:
             ctx.user_data.pop("mode", None)
             return await update.message.reply_text(
-                "Выбери коктейль кнопкой внизу", reply_markup=main_reply_kb())
+                "Выбери коктейль кнопкой внизу 👇", reply_markup=main_reply_kb())
         ml = parse_volume(text)
         if not ml or ml <= 0:
             return await update.message.reply_text("Не понял объём. Например: 0.5 или 500")
@@ -2706,7 +3013,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             reply_markup=list_kb("calc"))
 
     return await update.message.reply_text(
-        "Выбери кнопку внизу", reply_markup=main_reply_kb())
+        "Выбери кнопку внизу 👇", reply_markup=main_reply_kb())
 
 # ---------- доступ только для одобренных ----------
 
@@ -2749,7 +3056,7 @@ BTN_PREFIXES = [
 ]
 MODE_NAMES = {"rev": "✍️ Ввод в ревизию", "wh_in": "⏱ Ввод часов", "wh_edit": "⏱ Правка часов", "wh_edit_val": "⏱ Правка часов",
               "calc": "🧮 Расчёт", "inf_search": "🔎 Поиск настойки", "inf_vol": "🧪 Объём настойки",
-              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки"}
+              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки", "ed_text": "✏️ Редактор рецептур", "ed_photo": "📷 Фото коктейля"}
 _act_writes = {"n": 0}
 
 def log_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2991,6 +3298,8 @@ def main():
     app.add_handler(CommandHandler("products", products_cmd))
     app.add_handler(CommandHandler("activity", activity_cmd))
     app.add_handler(CommandHandler("remind_test", remind_test_cmd))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, on_webapp_data))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(CommandHandler("lockall", lockall_cmd))
     app.add_handler(CommandHandler("hours_backup", hours_backup_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL, restore_doc))

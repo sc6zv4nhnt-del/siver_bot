@@ -639,9 +639,9 @@ async def send_report(ctx, sess, sid: str):
 # ---------- клавиатуры ----------
 
 BTN_COCKTAILS = "🍹 Коктейли"
-BTN_CALC = "🧮 Калькулятор премиксов"
+BTN_CALC = "🧮 Премиксы"
 BTN_REV = "💀 Ревизия"
-BTN_HOURS = "⏱ Учёт рабочих часов"
+BTN_HOURS = "⏱ Учёт часов"
 BTN_PREPS = "🥫 Заготовки"
 BTN_ALC = "🍷 Алкоголь"
 BTN_ORD = "🛒 Нужно заказать"
@@ -650,20 +650,13 @@ BTN_NASTOYKI = "⚙️ Системное"
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "")      # адрес мини-приложения (GitHub Pages)
 
 def main_reply_kb():
-    return ReplyKeyboardMarkup(
-        [
-            [KeyboardButton(BTN_COCKTAILS)],
-            [KeyboardButton(BTN_CALC)],
-            [KeyboardButton(BTN_REV)],
-            [KeyboardButton(BTN_HOURS)],
-            [KeyboardButton(BTN_PREPS)],
-            [KeyboardButton(BTN_ALC)],
-            [KeyboardButton(BTN_ORD)],
-            [KeyboardButton(BTN_NASTOYKI)],
-        ] + ([[KeyboardButton("📱 Приложение", web_app=WebAppInfo(MINIAPP_URL))]] if MINIAPP_URL else []),
-        resize_keyboard=True,
-        is_persistent=True,
-    )
+    rows = [[KeyboardButton(BTN_COCKTAILS), KeyboardButton(BTN_CALC)],
+            [KeyboardButton(BTN_PREPS), KeyboardButton(BTN_ALC)],
+            [KeyboardButton(BTN_ORD), KeyboardButton(BTN_HOURS)]]
+    if MINIAPP_URL:
+        rows.append([KeyboardButton("📱 Приложение", web_app=WebAppInfo(MINIAPP_URL))])
+    rows.append([KeyboardButton(BTN_REV), KeyboardButton(BTN_NASTOYKI)])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 def list_kb(mode: str):
     prefix = "card" if mode == "card" else "calc"
@@ -716,14 +709,40 @@ def rev_list_kb(data, is_admin=False, delete_mode=False):
 
 # ---------- обработчики ----------
 
+RU_WD = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+RU_MG = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+
+def start_dashboard(user) -> str:
+    """Короткая сводка вместо списка коктейлей: дата, напоминание на сегодня, что ждёт заказа."""
+    now = now_local()
+    hello = "Доброе утро" if 5 <= now.hour < 12 else "Добрый день" if now.hour < 17 else "Добрый вечер" if now.hour < 23 else "Доброй ночи"
+    lines = [f"👋 {hello}, {user.first_name or 'друг'}!",
+             f"🗓 {RU_WD[now.weekday()].capitalize()}, {now.day} {RU_MG[now.month - 1]} · {now:%H:%M}",
+             "┈┈┈┈┈┈┈┈┈┈┈┈"]
+    if now.weekday() in REMINDERS:
+        lines.append("⏰ " + REMINDERS[now.weekday()][0].split("\n")[0])
+    need = [x for x in ord_items() if not x["done"]]
+    if need:
+        lines.append(f"🛒 Ждут заказа: {len(need)}")
+    k = worker_key(user.id)
+    if k:
+        ym = now.strftime("%Y-%m")
+        liters = sum(e["liters"] for e in prep_entries() if e["who"] == k and e["ts"][6:10] + "-" + e["ts"][3:5] == ym)
+        lines.append(f"🥫 Моя выработка за месяц: {ru(round(liters, 2))} л")
+    return "\n".join(lines + ["", "Выбери раздел внизу 👇"])
+
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.clear()
     err = refresh_cocktails()
     if err:
         await update.message.reply_text(
             f"Ошибка в cocktails.json:\n{err}\n\nИспользую прошлую версию рецептов.")
-    await update.message.reply_text("👇", reply_markup=main_reply_kb())
-    await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
+    try:
+        text = start_dashboard(update.effective_user)
+    except Exception as e:
+        print(f"[start] панель не собралась: {e}")
+        text = "Выбери раздел внизу 👇"
+    await update.message.reply_text(text, reply_markup=main_reply_kb())
 
 async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_cocktails()
@@ -1838,7 +1857,7 @@ def prep_kb(path: str, node: dict, uid: int = 0):
         p = i if path == "-" else f"{path}.{i}"
         rows.append([InlineKeyboardButton(f"{c.get('emoji', '🥫')} {n}", callback_data=f"prep|o|{p}")])
     if path == "-" and prep_can_stat(uid):
-        rows.append([InlineKeyboardButton("📊 Выработка за месяц", callback_data="prep|stat|-")])
+        rows.insert(1, [InlineKeyboardButton("📊 Выработка за месяц", callback_data="prep|stat|-")])
     if path != "-":
         rows.append([InlineKeyboardButton("← Назад", callback_data=f"prep|o|{prep_parent(path)}")])
     return InlineKeyboardMarkup(rows)
@@ -1899,6 +1918,10 @@ def prep_month_shift(ym: str, d: int) -> str:
     m += d
     return f"{y + (m - 1) // 12}-{(m - 1) % 12 + 1:02d}"
 
+def _bar(v: float, top: float, n: int = 8) -> str:
+    k = max(1 if v > 0 else 0, round(n * v / top)) if top else 0
+    return "▰" * k + "▱" * (n - k)
+
 def prep_stat_text(ym: str, uid: int, note: str = "") -> str:
     import calendar
     y, m = int(ym[:4]), int(ym[5:])
@@ -1908,6 +1931,7 @@ def prep_stat_text(ym: str, uid: int, note: str = "") -> str:
     lines = [note] if note else []
     lines += [f"📊 Выработка заготовок — {MONTHS_NOM[m - 1]} {y}", f"Период: 01.{m:02d} – {last}.{m:02d}", ""]
     grand = 0.0
+    top = max([e["liters"] for e in ents] + [1e-9])
     for k in keys:
         mine = [e for e in ents if e["who"] == k]
         by = {}
@@ -1916,7 +1940,7 @@ def prep_stat_text(ym: str, uid: int, note: str = "") -> str:
         total = sum(by.values())
         grand += total
         lines.append(f"👤 {WORKERS[k]['name']} — {ru(round(total, 2))} л")
-        lines += [f"   • {p} — {ru(round(v, 2))} л" for p, v in sorted(by.items(), key=lambda x: -x[1])] or ["   пока ничего"]
+        lines += [f"   {_bar(v, top)} {p.split(': ')[-1]} — {ru(round(v, 2))} л" for p, v in sorted(by.items(), key=lambda x: -x[1])] or ["   пока ничего"]
         lines.append("")
     if len(keys) > 1:
         lines.append(f"Всего: {ru(round(grand, 2))} л")
@@ -2096,7 +2120,7 @@ def seed_prep_log():
             prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
 
 VERSION_FILE = _data("notified_version.json")
-UPDATE_NOTE = "Новое: в «🍷 Алкоголь» виски, коньяки и остатки из ревизии; раздел «🛒 Нужно заказать»; в премиксе можно отметить, что заканчивается."
+UPDATE_NOTE = "Новое: меню стало компактнее, /start показывает сводку дня, у выработки появились шкалы."
 
 async def notify_update(app):
     """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
@@ -2104,7 +2128,7 @@ async def notify_update(app):
         return
     _write(VERSION_FILE, json.dumps({"version": BOT_VERSION}))       # метку — до отправки, чтобы не слать дважды
     schedule_backup()
-    n = await rem_send(app, f"Бот обновился\n{UPDATE_NOTE}\n\nНажми /start, чтобы обновить меню.",
+    n = await rem_send(app, f"Бот обновился.\n{UPDATE_NOTE}\n\nНажми /start, чтобы обновить меню.",
                        rem_recipients(), prefix="🔄 ")
     print(f"[обновление] сообщение отправлено: {n}")
 
@@ -2206,8 +2230,11 @@ def alc_get(path: str):
         return None, None
     return name, node
 
+def alc_count(node: dict) -> int:
+    return len(node.get("entries", [])) + sum(alc_count(c) for c in (node.get("items") or {}).values())
+
 def alc_kb(path: str, node: dict):
-    rows = [[InlineKeyboardButton(f"{c.get('emoji', '🍷')} {n}", callback_data=f"alc|o|{i if path == '-' else f'{path}.{i}'}")]
+    rows = [[InlineKeyboardButton(f"{c.get('emoji', '🍷')} {n} · {alc_count(c)}", callback_data=f"alc|o|{i if path == '-' else f'{path}.{i}'}")]
             for i, (n, c) in enumerate((node.get("items") or {}).items())]
     if path != "-":
         rows.append([InlineKeyboardButton("← Назад", callback_data=f"alc|o|{path.rsplit('.', 1)[0] if '.' in path else '-'}")])
@@ -2300,7 +2327,8 @@ def ord_add(names, user, src: str = "") -> list:
 
 def ord_view():
     items = ord_items()
-    lines = ["🛒 Нужно заказать", ""]
+    left = sum(1 for x in items if not x["done"])
+    lines = [f"🛒 Нужно заказать · осталось {left}" if items else "🛒 Нужно заказать", ""]
     for x in items:
         d = x["done"]
         who = f"заказал {d['by']} {d['ts'][:5]}" if d else f"добавил {x['by']} {x['ts'][:5]}" + (f" ({x['src']})" if x["src"] else "")
@@ -2741,7 +2769,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-ab"
+BOT_VERSION = "2026-12-14-ac"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):

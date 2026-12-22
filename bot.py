@@ -1,3 +1,4 @@
+import contextvars
 import asyncio, calendar, csv, difflib, functools, hashlib, hmac, io, json, os, re, time, uuid
 from telegram.error import NetworkError, TimedOut
 from telegram.ext import ApplicationHandlerStop, TypeHandler
@@ -444,6 +445,16 @@ def suspicious(sess):
 
 # ---------- составы ----------
 
+def guest_card_text(name: str) -> str:
+    c = COCKTAILS[name]
+    names = [i["name"] for i in c.get("serving", [])]
+    return f"{c.get('emoji', '🍸')} {name}\n\nИнгредиенты:\n" + ("\n".join(f"• {n}" for n in names) or EMPTY_CARD)
+
+def guest_recipe_text(name: str, ml: float) -> str:
+    c = COCKTAILS[name]
+    return (f"{c.get('emoji', '🍸')} Премикс «{name}» на {ru(ml / 1000)} л\n\nСостав:\n"
+            + "\n".join(f"• {i['name']}" for i in c["ingredients"]) + "\n\n🔒 Количества скрыты (гостевой доступ)")
+
 def serving_text(name: str) -> str:
     c = COCKTAILS[name]
     lines = [f"{c.get('emoji', '🍸')} {name} - на один бокал", ""]
@@ -649,7 +660,11 @@ BTN_NASTOYKI = "⚙️ Системное"
 
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "")      # адрес мини-приложения (GitHub Pages)
 
+
 def main_reply_kb():
+    if is_guest(_cur_uid.get()):
+        return ReplyKeyboardMarkup([[KeyboardButton(BTN_COCKTAILS), KeyboardButton(BTN_CALC)], [KeyboardButton(BTN_ALC)]],
+                                   resize_keyboard=True, is_persistent=True)
     rows = [[KeyboardButton(BTN_COCKTAILS), KeyboardButton(BTN_CALC)],
             [KeyboardButton(BTN_PREPS), KeyboardButton(BTN_ALC)],
             [KeyboardButton(BTN_ORD), KeyboardButton(BTN_HOURS)]]
@@ -715,6 +730,9 @@ RU_MG = ["января", "февраля", "марта", "апреля", "мая
 def start_dashboard(user) -> str:
     """Короткая сводка вместо списка коктейлей: дата, напоминание на сегодня, что ждёт заказа."""
     now = now_local()
+    if is_guest(user.id):
+        return (f"👋 Привет, {user.first_name or 'друг'}!\n┈┈┈┈┈┈┈┈┈┈┈┈\n👤 Гостевой доступ: цифры, заготовки и "
+                "закрытые разделы скрыты.\n\nВыбери раздел внизу 👇")
     hello = "Доброе утро" if 5 <= now.hour < 12 else "Добрый день" if now.hour < 17 else "Добрый вечер" if now.hour < 23 else "Доброй ночи"
     lines = [f"👋 {hello}, {user.first_name or 'друг'}!",
              f"🗓 {RU_WD[now.weekday()].capitalize()}, {now.day} {RU_MG[now.month - 1]} · {now:%H:%M}",
@@ -731,6 +749,10 @@ def start_dashboard(user) -> str:
         lines.append(f"🥫 Моя выработка за месяц: {ru(round(liters, 2))} л")
     return "\n".join(lines + ["", "Выбери раздел внизу 👇"])
 
+GUEST_HIDDEN = {BTN_REV, BTN_HOURS, BTN_PREPS, BTN_ORD, BTN_NASTOYKI, "📱 Приложение"}
+GUEST_OK_CB = ("card|", "calc|", "list|", "alc|", "noop")
+WRITE_ADMIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("✉️ Написать админу", callback_data="msg|admin")]])
+
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.clear()
     err = refresh_cocktails()
@@ -743,6 +765,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         print(f"[start] панель не собралась: {e}")
         text = "Выбери раздел внизу 👇"
     await update.message.reply_text(text, reply_markup=main_reply_kb())
+    if is_guest(update.effective_user.id):
+        await update.message.reply_text("Нужен полный доступ?", reply_markup=WRITE_ADMIN_KB)
 
 async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_cocktails()
@@ -750,6 +774,8 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
 
 async def rev_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if is_guest(update.effective_user.id):
+        return await update.message.reply_text("🔒 Недоступно в гостевом доступе.")
     ctx.user_data.pop("mode", None)
     await update.message.reply_text("Ревизия бара. Выбери действие:",
                                     reply_markup=rev_menu_kb())
@@ -758,12 +784,17 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_cocktails()
     q = update.callback_query
     d = q.data
+    if is_guest(q.from_user.id) and not d.startswith(GUEST_OK_CB):
+        return await q.answer("🔒 Недоступно в гостевом доступе", show_alert=True)
     if d.startswith("inf|") and not section_open(q.from_user.id):
         return await q.answer("🔒 Нет доступа", show_alert=True)
     await q.answer()
 
     if d == "noop":
         return
+
+    if d.startswith("rem|"):
+        return await on_rem_button(q, ctx, d)
 
     if d.startswith("ord|"):
         return await on_ord_button(q, ctx, d)
@@ -802,7 +833,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if COCKTAILS[name].get("photo"):
             try:
                 await q.message.reply_photo(COCKTAILS[name]["photo"])
-                await q.message.reply_text(serving_text(name), reply_markup=back_kb("card"))
+                await q.message.reply_text((guest_card_text(name) if is_guest(q.from_user.id) else serving_text(name)), reply_markup=back_kb("card"))
                 try:
                     await q.message.delete()
                 except Exception:
@@ -810,7 +841,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 return
             except Exception as e:
                 print(f"[фото] не отправилось у «{name}»: {e}")
-        await q.edit_message_text(serving_text(name), reply_markup=back_kb("card"))
+        await q.edit_message_text((guest_card_text(name) if is_guest(q.from_user.id) else serving_text(name)), reply_markup=back_kb("card"))
 
     elif d.startswith("calc|"):
         name = d.split("|", 1)[1]
@@ -1953,7 +1984,8 @@ def prep_stat_kb(ym: str, uid: int):
         nav.append(InlineKeyboardButton("▶️", callback_data=f"prep|stat|{prep_month_shift(ym, 1)}"))
     rows = [nav]
     if uid in ADMIN_IDS:
-        rows.append([InlineKeyboardButton("📜 Все записи", callback_data=f"prep|log|{ym}")])
+        rows.append([InlineKeyboardButton("📜 Все записи", callback_data=f"prep|log|{ym}"),
+                     InlineKeyboardButton("📥 Excel", callback_data=f"prep|xls|{ym}")])
     if worker_key(uid):
         rows.append([InlineKeyboardButton("↩️ Отменить мою последнюю запись", callback_data=f"prep|undo|{ym}")])
     rows.append([InlineKeyboardButton("← Назад", callback_data="prep|o|-")])
@@ -1982,6 +2014,12 @@ async def on_prep_button(q, ctx, d: str):
     action, arg = (parts[1] if len(parts) > 1 else "o"), (parts[2] if len(parts) > 2 else "-")
     uid = q.from_user.id
     root = lambda: prep_kb("-", {"items": PREPS}, uid)
+
+    if action == "xls":
+        if uid not in ADMIN_IDS:
+            return await q.answer("Нет доступа", show_alert=True)
+        await q.answer("Готовлю отчёт…")
+        return await send_month_report(ctx.application, arg, [uid])
 
     if action == "stat" or action == "log":
         if not prep_can_stat(uid):
@@ -2076,35 +2114,156 @@ async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str
 # ---------- напоминания о заказах ----------
 # {день недели (0 = пн): (текст, крайний час)}. Шлём каждые 3 часа с 9:00, пока не наступил крайний час.
 
-REMINDERS = {
-    0: ("Не проеби заявки! Сегодня склад и пиво\n🍺 Пиво — до 13:00, 📦 склад — до 22:00", 22),
-    2: ("СКЛАД ЗАКАЖИ\n📦 До 22:00", 22),
-    4: ("Закажи пиво!!!!!!\n🍺 До 13:00", 13),
+TASKS = {"beer": ("🍺 Пиво", 13), "stock": ("📦 Склад", 22), "shop": ("🏭 Цех", 17)}      # что заказываем и до какого часа
+REMINDERS = {            # день недели (0 = пн): (текст, что в этот день заказываем)
+    0: ("Не проеби заявки! Сегодня склад и пиво", ["beer", "stock"]),
+    2: ("СКЛАД ЗАКАЖИ и заявка в Цех!", ["stock", "shop"]),
+    4: ("Закажи пиво!!!!!!", ["beer"]),
+    6: ("Заявка в Цех!", ["shop"]),
 }
-REM_START, REM_STEP = 9, 3
+REM_START, REM_STEP = 9, 3       # первое напоминание в 9:00, дальше каждые 3 часа — пока не прошёл срок
 REM_FILE = _data("reminders_state.json")
 _rem_task = None
 
-def rem_due(now: datetime):
-    """(текст, метка слота), если сейчас время напоминания, иначе None."""
+def rem_state() -> dict:
+    return _json(_read_text(REM_FILE), {})
+
+def rem_save(st: dict):
+    _write(REM_FILE, json.dumps(st, ensure_ascii=False))
+
+def rem_remaining(now: datetime, st: dict) -> list:
+    """Что в этот день ещё не заказано и срок не вышел."""
     r = REMINDERS.get(now.weekday())
-    if r and now.hour in range(REM_START, r[1], REM_STEP):
-        return r[0], f"{now.date().isoformat()}-{now.hour}"
-    return None
+    done = st.get("done", {}).get(now.date().isoformat(), {})
+    return [t for t in (r[1] if r else []) if t not in done and TASKS[t][1] > now.hour]
+
+def rem_text(wd: int, remaining: list) -> str:
+    header, full = REMINDERS[wd]
+    head = header if remaining == full else "Не проеби заявки! Осталось:"
+    return head + "\n" + "\n".join(f"{TASKS[t][0]} — до {TASKS[t][1]}:00" for t in remaining)
+
+def rem_kb(remaining: list):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ Уже заказал: {TASKS[t][0]}", callback_data=f"rem|done|{t}")] for t in remaining])
 
 def rem_recipients() -> list:
     return sorted(ADMIN_IDS | STATIC_ALLOWED | load_allowed())
 
-async def rem_send(app, text: str, ids, prefix: str = "⏰ ") -> int:
+async def rem_send(app, text: str, ids, prefix: str = "⏰ ", markup=None) -> int:
     n = 0
     for uid in ids:
         try:
-            await app.bot.send_message(uid, f"{prefix}{text}")
+            await app.bot.send_message(uid, f"{prefix}{text}", reply_markup=markup)
             n += 1
         except Exception as e:
             print(f"[напоминание] не доставлено {uid}: {e}")
         await asyncio.sleep(0.05)
     return n
+
+async def on_rem_button(q, ctx, d: str):
+    task = d.split("|")[-1]
+    if task not in TASKS:
+        return
+    now, st = now_local(), rem_state()
+    today = now.date().isoformat()
+    day = st.setdefault("done", {}).setdefault(today, {})
+    if task in day:
+        return await q.answer(f"Уже отмечено: {day[task]}", show_alert=True)
+    who = ord_actor(q.from_user)
+    day[task] = f"{who} {now:%H:%M}"
+    st["done"] = {today: day}                      # старые дни не храним
+    rem_save(st)
+    schedule_backup()
+    left = rem_remaining(now, st)
+    text = f"✅ {TASKS[task][0]} заказано — {who}"
+    if left and now.weekday() in REMINDERS:
+        text += "\n\n" + rem_text(now.weekday(), left)
+    await q.edit_message_text(text, reply_markup=rem_kb(left) if left else None)
+    await rem_send(ctx.application, f"{TASKS[task][0]} уже заказано — {who}",
+                   [u for u in rem_recipients() if u != q.from_user.id], prefix="✅ ")
+
+# ---------- Excel-отчёт за месяц ----------
+
+def build_month_report(ym: str) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    y, m = int(ym[:4]), int(ym[5:])
+    wb = Workbook()
+    head_fill, bold = PatternFill("solid", fgColor="DDEBF7"), Font(bold=True)
+
+    def sheet(title, header, rows, widths, first=False):
+        ws = wb.active if first else wb.create_sheet()
+        ws.title = title
+        ws.append(header)
+        for c in ws[1]:
+            c.font, c.fill = bold, head_fill
+        for r in rows:
+            ws.append(r)
+            if r and str(r[0]).startswith(("Итого", "ВСЕГО")):
+                for c in ws[ws.max_row]:
+                    c.font = bold
+        for i, w in enumerate(widths):
+            ws.column_dimensions[chr(65 + i)].width = w
+        ws.freeze_panes = "A2"
+        return ws
+
+    in_month = lambda ts: ts[6:10] + "-" + ts[3:5] == ym
+    ents = [e for e in prep_entries() if in_month(e["ts"])]
+    rows, grand = [], 0.0
+    for k, w in WORKERS.items():
+        by = {}
+        for e in ents:
+            if e["who"] == k:
+                by[e["prep"]] = by.get(e["prep"], 0) + e["liters"]
+        rows += [[w["name"], p, round(v, 3)] for p, v in sorted(by.items())]
+        rows.append([f"Итого {w['name']}", "", round(sum(by.values()), 3)])
+        grand += sum(by.values())
+    rows.append(["ВСЕГО", "", round(grand, 3)])
+    sheet("Выработка", ["Сотрудник", "Заготовка", "Литры"], rows, [22, 40, 10], first=True)
+    sheet("Выработка · записи", ["Дата", "Время", "Сотрудник", "Заготовка", "Литры"],
+          [[e["ts"][:10], e["ts"][11:16], WORKERS.get(e["who"], {}).get("name", e["who"]), e["prep"], e["liters"]] for e in ents],
+          [12, 8, 20, 40, 10])
+
+    hours, rows = load_hours(), []
+    for k, w in WORKERS.items():
+        ent = month_entries(hours, k, ym)
+        rows += [[w["name"], datetime.fromisoformat(dt).strftime("%d.%m.%Y"), h] for dt, h in sorted(ent.items())]
+        rows.append([f"Итого {w['name']}", f"× {HOURLY_RATE} ₽ = {_money(sum(ent.values()) * HOURLY_RATE)}", sum(ent.values())])
+    sheet("Часы", ["Сотрудник", "Дата", "Часы"], rows, [22, 28, 10])
+
+    rows = []
+    for x in ord_items():
+        d = x["done"]
+        if in_month(x["ts"]) or (d and in_month(d["ts"])):
+            rows.append([x["name"], x["by"], x["ts"][:16], x["src"], d["by"] if d else "", d["ts"][:16] if d else ""])
+    sheet("Заказы", ["Позиция", "Добавил", "Когда", "Откуда", "Заказал", "Когда заказано"], rows, [30, 18, 18, 18, 18, 18])
+    for ws in wb.worksheets:
+        for row in ws.iter_rows(min_row=2):
+            for c in row:
+                c.alignment = Alignment(vertical="top")
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+async def send_month_report(app, ym: str, ids, auto: bool = False) -> int:
+    data = build_month_report(ym)
+    cap = f"📊 {'Отчёт за ' if auto else 'Отчёт: '}{MONTHS_NOM[int(ym[5:]) - 1].lower()} {ym[:4]}: выработка, часы, заказы"
+    n = 0
+    for uid in ids:
+        try:
+            await app.bot.send_document(uid, io.BytesIO(data), filename=f"report_{ym}.xlsx", caption=cap)
+            n += 1
+        except Exception as e:
+            print(f"[отчёт] не отправлен {uid}: {e}")
+    return n
+
+async def report_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/report — Excel за текущий месяц; /report 2026-11 — за указанный."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    ym = (ctx.args[0] if ctx.args else now_local().strftime("%Y-%m"))
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", ym):
+        return await update.message.reply_text("Формат: /report или /report 2026-11")
+    await send_month_report(ctx.application, ym, [update.effective_user.id])
 
 SEED_PREP_LOG = [   # разово добавленная выработка; повторно не добавляется (проверка по id)
     ("seed-1", "mikhail", "Основа для морса: Клюква", 2),
@@ -2120,7 +2279,7 @@ def seed_prep_log():
             prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
 
 VERSION_FILE = _data("notified_version.json")
-UPDATE_NOTE = "Новое: меню стало компактнее, /start показывает сводку дня, у выработки появились шкалы."
+UPDATE_NOTE = "Новое: гостевой доступ для новых сотрудников и связь с админом из бота."
 
 async def notify_update(app):
     """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
@@ -2135,6 +2294,8 @@ async def notify_update(app):
 async def on_webapp_data(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Команды из мини-приложения (см. miniapp/index.html). Все проверки — здесь, на стороне бота."""
     uid, msg = update.effective_user.id, update.effective_message
+    if is_guest(uid):
+        return
     d = _json(msg.web_app_data.data, {})
     a, reply = d.get("a"), msg.reply_text
     try:
@@ -2176,15 +2337,27 @@ async def on_webapp_data(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         print(f"[приложение] ошибка {a}: {e}")
         await reply("Что-то пошло не так, попробуй ещё раз.")
 
+def _prev_month(now: datetime) -> str:
+    return (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+
 async def reminder_loop(app):
     while True:
         try:
-            due = rem_due(now_local())
-            if due:
-                last = _json(_read_text(REM_FILE), {}).get("last")
-                if last != due[1]:
-                    _write(REM_FILE, json.dumps({"last": due[1]}))     # сначала метка — чтобы не продублировать после перезапуска
-                    await rem_send(app, due[0], rem_recipients())
+            now, st = now_local(), rem_state()
+            r = REMINDERS.get(now.weekday())
+            if r and now.hour in range(REM_START, max(TASKS[t][1] for t in r[1]), REM_STEP):
+                key = f"{now.date().isoformat()}-{now.hour}"
+                if st.get("last") != key:
+                    st["last"] = key                                   # сначала метка — чтобы не продублировать после перезапуска
+                    rem_save(st)
+                    left = rem_remaining(now, st)
+                    if left:
+                        await rem_send(app, rem_text(now.weekday(), left), rem_recipients(), markup=rem_kb(left))
+            if now.day <= 3 and now.hour >= 9 and st.get("report") != _prev_month(now):
+                st = rem_state()
+                st["report"] = _prev_month(now)                        # 1-го числа — Excel за прошедший месяц админам
+                rem_save(st)
+                await send_month_report(app, st["report"], sorted(ADMIN_IDS), auto=True)
         except Exception as e:
             print(f"[напоминание] ошибка: {e}")
         await asyncio.sleep(30)
@@ -2192,9 +2365,9 @@ async def reminder_loop(app):
 async def remind_test_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return
-    for text, _ in REMINDERS.values():
-        await rem_send(ctx.application, text, [update.effective_user.id])
-    await update.message.reply_text(f"Выше пример напоминаний. Получатели: {len(rem_recipients())} чел. "
+    for wd, (_, full) in REMINDERS.items():
+        await rem_send(ctx.application, rem_text(wd, full), [update.effective_user.id], markup=rem_kb(full))
+    await update.message.reply_text(f"Выше пример напоминаний (кнопки в тесте не отмечают заказ). Получатели: {len(rem_recipients())} чел. "
                                     f"Время — {WORK_TZ}, сейчас {now_local().strftime('%a %H:%M')}.")
 
 # ---------- алкоголь: вино и крепкое (alcohol.json) ----------
@@ -2262,8 +2435,8 @@ def alc_entry_text(e: dict, rv: dict = None) -> str:
         lines.append(alc_rev_line(e, rv))
     return "\n".join(lines)
 
-def alc_text(name: str, node: dict) -> str:
-    rv = load_revisions()
+def alc_text(name: str, node: dict, stock: bool = True) -> str:
+    rv = load_revisions() if stock else None
     return f"{node.get('emoji', '🍷')} <b>{_hesc(name)}</b>\n\n" + "\n\n".join(alc_entry_text(e, rv) for e in node.get("entries", []))
 
 async def open_alc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2281,7 +2454,7 @@ async def on_alc_button(q, ctx, d: str):
     if node.get("items"):
         title = "🍷 Алкоголь. Выбери раздел 👇" if path == "-" else f"{node.get('emoji', '🍷')} {name}. Выбери 👇"
         return await q.edit_message_text(title, reply_markup=alc_kb(path, node))
-    await q.edit_message_text(alc_text(name, node), parse_mode="HTML", reply_markup=alc_kb(path, {}))
+    await q.edit_message_text(alc_text(name, node, stock=not is_guest(q.from_user.id)), parse_mode="HTML", reply_markup=alc_kb(path, {}))
 
 # ---------- «Нужно заказать» ----------
 ORDER_LOG = _data("to_order.jsonl")     # журнал: добавили / заказали / убрали (только дописывается)
@@ -2571,6 +2744,8 @@ STATE_FILES = {            # что входит в резервную копи�
     "notified_version.json": lambda: VERSION_FILE,
     "recipe_edits.json": lambda: EDITS_FILE,
     "to_order.jsonl": lambda: ORDER_LOG,
+    "reminders_state.json": lambda: REM_FILE,
+    "guest_access.json": lambda: GUEST_FILE,
 }
 
 def _read_text(path: str) -> str:
@@ -2659,7 +2834,7 @@ def apply_bundle(bundle: dict) -> str:
                                     ensure_ascii=False, indent=2))
 
     # доступы: из копии только если на диске их нет (чтобы не вернуть удалённых)
-    for name in ("access.json", "section_access.json", "notified_version.json", "recipe_edits.json"):
+    for name in ("access.json", "section_access.json", "notified_version.json", "recipe_edits.json", "reminders_state.json", "guest_access.json"):
         if not local[name] and files.get(name):
             _write(STATE_FILES[name](), files[name])
     plog = _merge_lines(local["prep_log.jsonl"], files.get("prep_log.jsonl", ""), _hours_key)
@@ -2769,7 +2944,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-ac"
+BOT_VERSION = "2026-12-14-af"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3113,6 +3288,13 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_cocktails()
     text = (update.message.text or "").strip()
 
+    if is_guest(update.effective_user.id):
+        if text in GUEST_HIDDEN:
+            ctx.user_data.pop("mode", None)
+            return await update.message.reply_text("🔒 Это недоступно в гостевом доступе.", reply_markup=main_reply_kb())
+        if ctx.user_data.get("mode") not in (None, "calc", "msg_admin"):
+            ctx.user_data.pop("mode", None)
+
     if text == BTN_COCKTAILS:
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text("Коктейли:", reply_markup=list_kb("card"))
@@ -3151,6 +3333,18 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # ---------- учёт рабочих часов ----------
     if mode in ("wh_in", "wh_edit", "wh_edit_val"):
         return await hours_text(update, ctx, text)
+
+    if mode == "msg_admin":
+        return await send_admin_message(update, ctx, text)
+
+    if mode == "adm_reply" and update.effective_user.id in ADMIN_IDS:
+        to = ctx.user_data.pop("reply_uid", None)
+        ctx.user_data.pop("mode", None)
+        try:
+            await ctx.bot.send_message(to, f"✉️ Ответ админа:\n\n{text}")
+            return await update.message.reply_text("✅ Отправлено.")
+        except Exception:
+            return await update.message.reply_text("Не получилось отправить: пользователь недоступен.")
 
     if mode == "ord_add":
         return await on_ord_text(update, ctx, text)
@@ -3262,9 +3456,13 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ml = parse_volume(text)
         if not ml or ml <= 0:
             return await update.message.reply_text("Не понял объём. Например: 0.5 или 500")
-        await update.message.reply_text(recipe_text(name, ml))
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚠️ Что-то заканчивается?", callback_data=f"ord|pk|{list(COCKTAILS).index(name)}")]]
-                                  + list(list_kb("calc").inline_keyboard))
+        if is_guest(update.effective_user.id):
+            await update.message.reply_text(guest_recipe_text(name, ml))
+            kb = list_kb("calc")
+        else:
+            await update.message.reply_text(recipe_text(name, ml))
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚠️ Что-то заканчивается?", callback_data=f"ord|pk|{list(COCKTAILS).index(name)}")]]
+                                      + list(list_kb("calc").inline_keyboard))
         return await update.message.reply_text(
             f"Можно ввести другой объём для «{name}» или выбрать другой коктейль.",
             reply_markup=kb)
@@ -3295,8 +3493,42 @@ def save_allowed(ids: set):
     os.replace(tmp, ACCESS_FILE)
     schedule_backup()
 
-def is_allowed(uid: int) -> bool:
+GUEST_FILE = _data("guest_access.json")        # гостевой доступ: без цифр, методов и закрытых разделов
+_cur_uid = contextvars.ContextVar("cur_uid", default=0)     # кто сейчас пишет боту (ставит gatekeeper)
+
+def load_guests() -> set:
+    try:
+        with open(GUEST_FILE, encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+def save_guests(ids: set):
+    tmp = GUEST_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(ids), f)
+    os.replace(tmp, GUEST_FILE)
+    schedule_backup()
+
+def is_full(uid: int) -> bool:
     return uid in ADMIN_IDS or uid in STATIC_ALLOWED or uid in load_allowed()
+
+def is_guest(uid: int) -> bool:
+    return not is_full(uid) and uid in load_guests()
+
+def is_allowed(uid: int) -> bool:
+    return is_full(uid) or uid in load_guests()
+
+def set_level(uid: int, level: str):
+    full, guests = load_allowed(), load_guests()
+    if level == "full":
+        full.add(uid); guests.discard(uid)
+    else:
+        guests.add(uid); full.discard(uid)
+    save_allowed(full)
+    save_guests(guests)
+
+GUEST_TEXT = "Дали доступ гостевой. Цифры и заготовки не видны"
 
 # ---------- журнал действий пользователей (для админов: /activity) ----------
 
@@ -3395,35 +3627,59 @@ async def activity_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for chunk in chunk_lines(lines):
         await update.message.reply_text(chunk)
 
+def access_kb(uid: int, reply: bool = False):
+    rows = [[InlineKeyboardButton("✅ Полный доступ", callback_data=f"acc|full|{uid}"),
+             InlineKeyboardButton("👤 Гостевой", callback_data=f"acc|guest|{uid}")],
+            [InlineKeyboardButton("❌ Отклонить", callback_data=f"acc|no|{uid}")]]
+    if reply:
+        rows.insert(1, [InlineKeyboardButton("💬 Ответить", callback_data=f"acc|re|{uid}")])
+    return InlineKeyboardMarkup(rows)
+
+def _who(user) -> str:
+    return f"{user.full_name} ({'@' + user.username if user.username else 'без username'}), ID {user.id}"
+
+async def send_admin_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    user = update.effective_user
+    ctx.user_data.pop("mode", None)
+    for admin in ADMIN_IDS:
+        try:
+            await ctx.bot.send_message(admin, f"✉️ Сообщение от {_who(user)}:\n\n{text[:1500]}", reply_markup=access_kb(user.id, reply=True))
+        except Exception as e:
+            print(f"[доступ] не удалось написать админу {admin}: {e}")
+    await update.message.reply_text("✅ Отправлено админу. Ответ придёт сюда.")
+
 async def gatekeeper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Пропускает только одобренных. Остальным отвечает и останавливает обработку."""
+    """Пропускает только одобренных (полный или гостевой доступ). Остальным отвечает и останавливает обработку."""
     user = update.effective_user
     if user is None:
+        raise ApplicationHandlerStop
+    _cur_uid.set(user.id)
+    q = update.callback_query
+    if q and q.data == "msg|admin":                         # «Написать админу» доступно всем, в том числе без доступа
+        await q.answer()
+        ctx.user_data["mode"] = "msg_admin"
+        await q.message.reply_text("✉️ Напиши сообщение админу одним сообщением (кто ты и зачем нужен доступ).")
         raise ApplicationHandlerStop
     if is_allowed(user.id):
         log_activity(update, ctx)
         return
-    if update.callback_query:
-        await update.callback_query.answer("Нет доступа", show_alert=True)
+    if q:
+        await q.answer("Нет доступа", show_alert=True)
     elif update.message:
+        if ctx.user_data.get("mode") == "msg_admin" and update.message.text and not update.message.text.startswith("/"):
+            await send_admin_message(update, ctx, update.message.text.strip())
+            raise ApplicationHandlerStop
         await update.message.reply_text(
             "⛔ Бот только для сотрудников.\n"
             f"Твой ID: {user.id}\n"
-            "Запрос на доступ отправлен администратору.")
+            "Запрос на доступ отправлен администратору. Можешь написать ему сообщение 👇",
+            reply_markup=WRITE_ADMIN_KB)
         requested = ctx.bot_data.setdefault("requested", set())
         if user.id not in requested:
             requested.add(user.id)
-            uname = f"@{user.username}" if user.username else "без username"
-            kb = InlineKeyboardMarkup([[
-                InlineKeyboardButton("✅ Одобрить", callback_data=f"acc|ok|{user.id}"),
-                InlineKeyboardButton("❌ Отклонить", callback_data=f"acc|no|{user.id}"),
-            ]])
             for admin in ADMIN_IDS:
                 try:
-                    await ctx.bot.send_message(
-                        admin,
-                        f"🔔 Запрос доступа\n{user.full_name} ({uname})\nID: {user.id}",
-                        reply_markup=kb)
+                    await ctx.bot.send_message(admin, f"🔔 Запрос доступа\n{_who(user)}", reply_markup=access_kb(user.id))
                 except Exception as e:
                     print(f"[доступ] не удалось написать админу {admin}: {e}")
     raise ApplicationHandlerStop
@@ -3438,25 +3694,54 @@ async def on_access(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         uid = int(uid)
     except ValueError:
         return
-    if action == "ok":
-        ids = load_allowed()
-        ids.add(uid)
-        save_allowed(ids)
-        await q.edit_message_text(f"✅ Доступ одобрен: {uid}")
-        try:
-            await ctx.bot.send_message(uid, "✅ Доступ открыт. Нажми /start")
-        except Exception:
-            pass
+    base = q.message.text or ""
+    if action == "re":
+        ctx.user_data.update(mode="adm_reply", reply_uid=uid)
+        return await q.message.reply_text(f"💬 Напиши ответ для {uid} одним сообщением.")
+    if uid in ADMIN_IDS or uid in STATIC_ALLOWED:
+        return await q.edit_message_text(base + "\n\n(Этот пользователь задан в переменных, у него полный доступ.)")
+    if action in ("ok", "full"):
+        set_level(uid, "full")
+        await q.edit_message_text(base + "\n\n✅ Выдан полный доступ")
+        note = "✅ Доступ открыт. Нажми /start"
+    elif action == "guest":
+        set_level(uid, "guest")
+        await q.edit_message_text(base + "\n\n👤 Выдан гостевой доступ")
+        note = GUEST_TEXT + "\nНажми /start"
     else:
-        await q.edit_message_text(f"❌ Отклонено: {uid}")
+        await q.edit_message_text(base + "\n\n❌ Отклонено")
+        return
+    try:
+        await ctx.bot.send_message(uid, note)
+    except Exception:
+        pass
 
 async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return
-    ids = sorted(load_allowed() | STATIC_ALLOWED)
-    body = "\n".join(f"• {i}" for i in ids) or "— пока никого"
+    full = sorted(load_allowed() | STATIC_ALLOWED)
+    guests = sorted(load_guests() - set(full))
     await update.message.reply_text(
-        f"Одобренные пользователи:\n{body}\n\nУбрать доступ: /remove ID")
+        "Полный доступ:\n" + ("\n".join(f"• {i}" for i in full) or "— пока никого")
+        + "\n\nГостевой доступ:\n" + ("\n".join(f"• {i}" for i in guests) or "— никого")
+        + "\n\nУбрать доступ: /remove ID\nСделать гостем: /guest ID · дать полный: /full ID")
+
+async def level_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/guest ID — перевести в гости, /full ID — дать полный доступ."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    cmd = update.message.text.split()[0].lstrip("/").split("@")[0].lower()
+    if not ctx.args or not ctx.args[0].lstrip("-").isdigit():
+        return await update.message.reply_text("Формат: /guest 123456789 или /full 123456789")
+    uid = int(ctx.args[0])
+    if uid in ADMIN_IDS or uid in STATIC_ALLOWED:
+        return await update.message.reply_text("Этот пользователь задан в переменных (ADMIN_IDS / ALLOWED_IDS), у него всегда полный доступ.")
+    set_level(uid, "full" if cmd == "full" else "guest")
+    await update.message.reply_text(f"{'✅ Полный' if cmd == 'full' else '👤 Гостевой'} доступ: {uid}")
+    try:
+        await ctx.bot.send_message(uid, ("✅ Доступ открыт. Нажми /start" if cmd == "full" else GUEST_TEXT + "\nНажми /start"))
+    except Exception:
+        pass
 
 async def remove_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
@@ -3468,11 +3753,13 @@ async def remove_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text(
             "Этот пользователь задан в переменных окружения (ADMIN_IDS / ALLOWED_IDS), "
             "убрать его можно только там.")
-    ids = load_allowed()
-    if uid not in ids:
+    ids, guests = load_allowed(), load_guests()
+    if uid not in ids and uid not in guests:
         return await update.message.reply_text("Такого ID нет в списке.")
     ids.discard(uid)
+    guests.discard(uid)
     save_allowed(ids)
+    save_guests(guests)
     ctx.bot_data.get("requested", set()).discard(uid)
     await update.message.reply_text(f"Доступ убран: {uid}")
 
@@ -3550,11 +3837,13 @@ def main():
     app.add_handler(CallbackQueryHandler(on_access, pattern=r"^acc\|"))
     app.add_handler(CommandHandler("users", users_cmd))
     app.add_handler(CommandHandler("remove", remove_cmd))
+    app.add_handler(CommandHandler(["guest", "full"], level_cmd))
     app.add_handler(CommandHandler("alias", alias_cmd))
     app.add_handler(CommandHandler("merge", merge_cmd))
     app.add_handler(CommandHandler("products", products_cmd))
     app.add_handler(CommandHandler("activity", activity_cmd))
     app.add_handler(CommandHandler("remind_test", remind_test_cmd))
+    app.add_handler(CommandHandler("report", report_cmd))
     app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, on_webapp_data))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(CommandHandler("lockall", lockall_cmd))

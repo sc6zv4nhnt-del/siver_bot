@@ -2104,7 +2104,7 @@ async def notify_update(app):
         return
     _write(VERSION_FILE, json.dumps({"version": BOT_VERSION}))       # метку — до отправки, чтобы не слать дважды
     schedule_backup()
-    n = await rem_send(app, f"Бот обновился\n{UPDATE_NOTE}\nДобавил раздел алкоголя и пометки позиций для заказа\n\nНажми /start, чтобы обновить меню.",
+    n = await rem_send(app, f"Бот обновился\n{UPDATE_NOTE}\n\nНажми /start, чтобы обновить меню.",
                        rem_recipients(), prefix="🔄 ")
     print(f"[обновление] сообщение отправлено: {n}")
 

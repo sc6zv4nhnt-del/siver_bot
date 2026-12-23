@@ -73,6 +73,18 @@ def ru(x: float) -> str:
     """Число с запятой вместо точки — как принято в русском."""
     return f"{x:.3f}".rstrip("0").rstrip(".").replace(".", ",")
 
+def bottles_text(liters: float) -> str:
+    """Сколько это бутылок по 0,7 и по 0,5 л."""
+    n = lambda x: ru(round(x, 1))
+    return f"≈ {n(liters / 0.7)} бут. по 0,7 л · {n(liters / 0.5)} по 0,5 л"
+
+def bottles_note(name: str, vol: float) -> str:
+    """« (≈ …)» — только если позиция однозначно является настойкой."""
+    try:
+        return f" ({bottles_text(vol)})" if vol > 0 and len(order_match(name)) == 1 else ""
+    except Exception:
+        return ""
+
 def fmt_amount(amount: float, unit: str) -> str:
     u = unit.strip().lower()
     if u.startswith("г") and abs(amount) >= 1000:
@@ -656,21 +668,23 @@ BTN_HOURS = "⏱ Учёт часов"
 BTN_PREPS = "🥫 Заготовки"
 BTN_ALC = "🍷 Алкоголь"
 BTN_ORD = "🛒 Нужно заказать"
+BTN_INFLIST = "🧪 Настойки"
+BTN_CONTACT = "📨 Связь с администратором"
+DENY_TEXT = "Недостаточно доступа, обратитесь к администратору."
 BTN_NASTOYKI = "⚙️ Системное"
 
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "")      # адрес мини-приложения (GitHub Pages)
 
 
 def main_reply_kb():
-    if is_guest(_cur_uid.get()):
-        return ReplyKeyboardMarkup([[KeyboardButton(BTN_COCKTAILS), KeyboardButton(BTN_CALC)], [KeyboardButton(BTN_ALC)]],
-                                   resize_keyboard=True, is_persistent=True)
-    rows = [[KeyboardButton(BTN_COCKTAILS), KeyboardButton(BTN_CALC)],
-            [KeyboardButton(BTN_PREPS), KeyboardButton(BTN_ALC)],
-            [KeyboardButton(BTN_ORD), KeyboardButton(BTN_HOURS)]]
-    if MINIAPP_URL:
-        rows.append([KeyboardButton("📱 Приложение", web_app=WebAppInfo(MINIAPP_URL))])
+    rows = [[KeyboardButton(BTN_COCKTAILS), KeyboardButton(BTN_INFLIST)],
+            [KeyboardButton(BTN_CALC), KeyboardButton(BTN_ALC)],
+            [KeyboardButton(BTN_PREPS), KeyboardButton(BTN_ORD)],
+            [KeyboardButton(BTN_HOURS)]]
+    if MINIAPP_URL and not is_guest(_cur_uid.get()):
+        rows[-1].append(KeyboardButton("📱 Приложение", web_app=WebAppInfo(MINIAPP_URL)))
     rows.append([KeyboardButton(BTN_REV), KeyboardButton(BTN_NASTOYKI)])
+    rows.append([KeyboardButton(BTN_CONTACT)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 def list_kb(mode: str):
@@ -731,8 +745,8 @@ def start_dashboard(user) -> str:
     """Короткая сводка вместо списка коктейлей: дата, напоминание на сегодня, что ждёт заказа."""
     now = now_local()
     if is_guest(user.id):
-        return (f"👋 Привет, {user.first_name or 'друг'}!\n┈┈┈┈┈┈┈┈┈┈┈┈\n👤 Гостевой доступ: цифры, заготовки и "
-                "закрытые разделы скрыты.\n\nВыбери раздел внизу 👇")
+        return (f"👋 Привет, {user.first_name or 'друг'}!\n┈┈┈┈┈┈┈┈┈┈┈┈\n👤 Гостевой доступ: цифры и часть разделов закрыты.\n"
+                "Нужно больше? Нажми «📨 Связь с администратором».\n\nВыбери раздел внизу 👇")
     hello = "Доброе утро" if 5 <= now.hour < 12 else "Добрый день" if now.hour < 17 else "Добрый вечер" if now.hour < 23 else "Доброй ночи"
     lines = [f"👋 {hello}, {user.first_name or 'друг'}!",
              f"🗓 {RU_WD[now.weekday()].capitalize()}, {now.day} {RU_MG[now.month - 1]} · {now:%H:%M}",
@@ -742,16 +756,22 @@ def start_dashboard(user) -> str:
     need = [x for x in ord_items() if not x["done"]]
     if need:
         lines.append(f"🛒 Ждут заказа: {len(need)}")
-    k = worker_key(user.id)
+    k = maker_key(user.id)
     if k:
         ym = now.strftime("%Y-%m")
         liters = sum(e["liters"] for e in prep_entries() if e["who"] == k and e["ts"][6:10] + "-" + e["ts"][3:5] == ym)
         lines.append(f"🥫 Моя выработка за месяц: {ru(round(liters, 2))} л")
     return "\n".join(lines + ["", "Выбери раздел внизу 👇"])
 
-GUEST_HIDDEN = {BTN_REV, BTN_HOURS, BTN_PREPS, BTN_ORD, BTN_NASTOYKI, "📱 Приложение"}
-GUEST_OK_CB = ("card|", "calc|", "list|", "alc|", "noop")
+GUEST_CLOSED = {BTN_REV, BTN_PREPS, BTN_ORD, BTN_NASTOYKI, "📱 Приложение"}      # закрытые для гостей разделы
+GUEST_OK_CB = ("card|", "calc|", "list|", "alc|", "noop", "wh|", "msg|")
 WRITE_ADMIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("✉️ Написать админу", callback_data="msg|admin")]])
+
+async def open_inf_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    refresh_infusions()
+    ctx.user_data.pop("mode", None)
+    lines = [f"🧪 Настойки · {len(INFUSIONS)}", ""] + [f"{c.get('emoji', '🧪')} {n}" for n, c in INFUSIONS.items()]
+    await update.message.reply_text("\n".join(lines))
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.clear()
@@ -775,7 +795,7 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def rev_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_guest(update.effective_user.id):
-        return await update.message.reply_text("🔒 Недоступно в гостевом доступе.")
+        return await update.message.reply_text("🔒 " + DENY_TEXT)
     ctx.user_data.pop("mode", None)
     await update.message.reply_text("Ревизия бара. Выбери действие:",
                                     reply_markup=rev_menu_kb())
@@ -784,8 +804,10 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_cocktails()
     q = update.callback_query
     d = q.data
+    if ctx.user_data.get("mode") == "msg_admin" and not d.startswith("msg|"):
+        ctx.user_data.pop("mode", None)
     if is_guest(q.from_user.id) and not d.startswith(GUEST_OK_CB):
-        return await q.answer("🔒 Недоступно в гостевом доступе", show_alert=True)
+        return await q.answer("🔒 " + DENY_TEXT, show_alert=True)
     if d.startswith("inf|") and not section_open(q.from_user.id):
         return await q.answer("🔒 Нет доступа", show_alert=True)
     await q.answer()
@@ -801,6 +823,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if d.startswith("alc|"):
         return await on_alc_button(q, ctx, d)
+
+    if d.startswith("io|"):
+        return await on_io_button(q, ctx, d)
 
     if d.startswith("ed|"):
         return await on_edit_button(q, ctx, d)
@@ -1252,6 +1277,9 @@ def apply_item(sess, line: str, uid: int, who: str, batch=None, force=None, via=
         items[key] = it
         msg = (f"✅ {name}: {ru(vol)} л{conv}" if typed == name
                else f"✅ «{typed}» → {name}: {ru(vol)} л{conv}")
+    bn = bottles_note(it["name"], it["volume_l"] if sub else abs(vol))
+    if bn:
+        msg += bn
     it.setdefault("by", [])
     if len(it["by"]) < 20:
         it["by"].append(who)
@@ -1633,7 +1661,7 @@ def fmt_inf_amount(amount: float, unit: str) -> str:
 
 def inf_recipe_text(name: str, liters: float) -> str:
     c = INFUSIONS[name]
-    lines = [f"{c.get('emoji', '🧪')} Для {ru(liters)} л настойки «{name}»:", ""]
+    lines = [f"{c.get('emoji', '🧪')} Для {ru(liters)} л ({bottles_text(liters)}) настойки «{name}»:", ""]
     ingredients = c.get("ingredients") or []
     if not ingredients:
         return "\n".join(lines + ["Состав пока не заполнен."])
@@ -1754,8 +1782,8 @@ def order_text(text: str) -> str:
         out += ["⚠️ НЕ ПОСЧИТАНО (пришли эти строки отдельно):"] + problems + [""]
     if not accepted:
         return "\n".join(out + ["Считать нечего."])
-    out += ["🧾 Заявка:"] + [f"• {n} — {ru(v)} л" for n, v in accepted.items()]
-    out += [f"Всего: {ru(sum(accepted.values()))} л", "", "🛒 Ингредиенты:"]
+    out += ["🧾 Заявка:"] + [f"• {n} — {ru(v)} л ({bottles_text(v)})" for n, v in accepted.items()]
+    out += [f"Всего: {ru(sum(accepted.values()))} л ({bottles_text(sum(accepted.values()))})", "", "🛒 Ингредиенты:"]
     order = sorted(totals.items(), key=lambda x: (x[0][1] != "л", -x[1]))
     out += [f"• {ing} — {fmt_inf_amount(a, unit)}" for (ing, unit), a in order]
     if notes:
@@ -1770,6 +1798,7 @@ def section_kb(uid: int = 0):
         [InlineKeyboardButton(BTN_ORDER_TEXT, callback_data="inf|order")],
     ]
     if uid in ADMIN_IDS:
+        rows.append([InlineKeyboardButton("📋 Заявки настойки", callback_data="io|home")])
         rows.append([InlineKeyboardButton("✏️ Редактор рецептур", callback_data="ed|home")])
     return InlineKeyboardMarkup(rows)
 
@@ -1909,11 +1938,12 @@ def prep_text(name: str, node: dict, liters: float) -> str:
 
 PREP_LOG = _data("prep_log.jsonl")     # журнал: кто и сколько литров сделал (только дописывается)
 
-def worker_key(uid: int):
-    return next((k for k, w in WORKERS.items() if w["id"] == uid), None)
+def maker_key(uid: int):
+    """Тот, кто делает заготовки (Михаил, Тимофей): им записывается выработка."""
+    return next((k for k, w in BASE_WORKERS.items() if w["id"] == uid), None)
 
 def prep_can_stat(uid: int) -> bool:
-    return uid in ADMIN_IDS or worker_key(uid) is not None
+    return uid in ADMIN_IDS or maker_key(uid) is not None
 
 def prep_label(path: str) -> str:
     names, node, parts = [], {"items": PREPS}, ([] if path == "-" else path.split("."))
@@ -1956,7 +1986,7 @@ def _bar(v: float, top: float, n: int = 8) -> str:
 def prep_stat_text(ym: str, uid: int, note: str = "") -> str:
     import calendar
     y, m = int(ym[:4]), int(ym[5:])
-    keys = list(WORKERS) if uid in ADMIN_IDS else [k for k in [worker_key(uid)] if k]
+    keys = list(BASE_WORKERS) if uid in ADMIN_IDS else [k for k in [maker_key(uid)] if k]
     ents = [e for e in prep_entries() if e["ts"][6:10] + "-" + e["ts"][3:5] == ym]
     last = calendar.monthrange(y, m)[1]
     lines = [note] if note else []
@@ -1986,7 +2016,7 @@ def prep_stat_kb(ym: str, uid: int):
     if uid in ADMIN_IDS:
         rows.append([InlineKeyboardButton("📜 Все записи", callback_data=f"prep|log|{ym}"),
                      InlineKeyboardButton("📥 Excel", callback_data=f"prep|xls|{ym}")])
-    if worker_key(uid):
+    if maker_key(uid):
         rows.append([InlineKeyboardButton("↩️ Отменить мою последнюю запись", callback_data=f"prep|undo|{ym}")])
     rows.append([InlineKeyboardButton("← Назад", callback_data="prep|o|-")])
     return InlineKeyboardMarkup(rows)
@@ -2038,7 +2068,7 @@ async def on_prep_button(q, ctx, d: str):
         return
 
     if action in ("rec", "undo"):
-        who = worker_key(uid)
+        who = maker_key(uid)
         if not who:
             return await q.answer("Записывать могут только Михаил и Тимофей", show_alert=True)
         ts = now_local().strftime("%d.%m.%Y %H:%M:%S")
@@ -2070,7 +2100,7 @@ async def on_prep_button(q, ctx, d: str):
         note = f"↩️ Отменено: {e['prep']} — {ru(e['liters'])} л ({e['ts'][:5]})"
         return await q.edit_message_text(prep_stat_text(arg, uid, note), reply_markup=prep_stat_kb(arg, uid))
     if action == "undo1":
-        who = worker_key(uid)
+        who = maker_key(uid)
         e = next((x for x in prep_entries() if x["id"] == arg and x["who"] == who), None)
         if not e:
             return await q.answer("Запись уже отменена", show_alert=True)
@@ -2084,12 +2114,12 @@ async def on_prep_button(q, ctx, d: str):
     if node.get("items"):
         return await q.edit_message_text(f"{node.get('emoji', '🥫')} {name}. Выбери 👇" if path != "-" else "🥫 Заготовки. Выбери 👇",
                                          reply_markup=prep_kb(path, node, uid))
-    if not prep_ready(node) and not (worker_key(uid) and node.get("track")):
+    if not prep_ready(node) and not (maker_key(uid) and node.get("track")):
         return await q.edit_message_text(prep_comp_text(name, node), reply_markup=prep_back_kb(path))
     ctx.user_data["mode"] = "prep_vol"
     ctx.user_data["prep_path"] = path
     await q.edit_message_text(f"{node.get('emoji', '🥫')} «{name}»\nСколько литров делаешь? Например: 3 или 500 мл"
-                              + ("\nПокажу раскладку, потом можно записать выработку." if worker_key(uid) and node.get("track") else ""),
+                              + ("\nПокажу раскладку, потом можно записать выработку." if maker_key(uid) and node.get("track") else ""),
                               reply_markup=prep_back_kb(path))
 
 async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
@@ -2097,7 +2127,7 @@ async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str
     path = ctx.user_data.get("prep_path", "-")
     name, node = prep_get(path)
     uid = update.effective_user.id
-    if not node or (not prep_ready(node) and not (worker_key(uid) and node.get("track"))):
+    if not node or (not prep_ready(node) and not (maker_key(uid) and node.get("track"))):
         ctx.user_data.pop("mode", None)
         return await update.message.reply_text("Выбери заготовку из списка 👇",
                                                reply_markup=prep_kb("-", {"items": PREPS}, uid))
@@ -2105,7 +2135,7 @@ async def on_prep_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str
     if not ml or ml <= 0:
         return await update.message.reply_text("Не понял объём. Например: 3 или 500 мл")
     rows = []
-    if worker_key(uid) and node.get("track"):
+    if maker_key(uid) and node.get("track"):
         rows.append([InlineKeyboardButton(f"✅ Записать: сделал {ru(ml / 1000)} л", callback_data=f"prep|rec|{path}|{int(round(ml))}")])
     rows.append([InlineKeyboardButton("← Назад", callback_data=f"prep|o|{prep_parent(path)}")])
     body = prep_text(name, node, ml / 1000) if prep_ready(node) else prep_comp_text(name, node)
@@ -2209,7 +2239,7 @@ def build_month_report(ym: str) -> bytes:
     in_month = lambda ts: ts[6:10] + "-" + ts[3:5] == ym
     ents = [e for e in prep_entries() if in_month(e["ts"])]
     rows, grand = [], 0.0
-    for k, w in WORKERS.items():
+    for k, w in BASE_WORKERS.items():
         by = {}
         for e in ents:
             if e["who"] == k:
@@ -2227,7 +2257,7 @@ def build_month_report(ym: str) -> bytes:
     for k, w in WORKERS.items():
         ent = month_entries(hours, k, ym)
         rows += [[w["name"], datetime.fromisoformat(dt).strftime("%d.%m.%Y"), h] for dt, h in sorted(ent.items())]
-        rows.append([f"Итого {w['name']}", f"× {HOURLY_RATE} ₽ = {_money(sum(ent.values()) * HOURLY_RATE)}", sum(ent.values())])
+        rows.append([f"Итого {w['name']}", f"× {rate_of(k, ym)} ₽ = {_money(sum(ent.values()) * rate_of(k, ym))}", sum(ent.values())])
     sheet("Часы", ["Сотрудник", "Дата", "Часы"], rows, [22, 28, 10])
 
     rows = []
@@ -2279,7 +2309,7 @@ def seed_prep_log():
             prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
 
 VERSION_FILE = _data("notified_version.json")
-UPDATE_NOTE = "Новое: гостевой доступ для новых сотрудников и связь с админом из бота."
+UPDATE_NOTE = "Новое: учёт часов для всех, раздел «Настойки», количество бутылок в расчётах и кнопка «Связь с администратором»."
 
 async def notify_update(app):
     """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
@@ -2310,7 +2340,7 @@ async def on_webapp_data(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ym = now_local().strftime("%Y-%m")
             await reply(prep_stat_text(ym, uid), reply_markup=prep_stat_kb(ym, uid))
         elif a == "rec":
-            who, liters = worker_key(uid), float(d.get("l") or 0)
+            who, liters = maker_key(uid), float(d.get("l") or 0)
             name, node = prep_get(str(d.get("p", "")))
             if not who or node is None or not node.get("track") or not 0 < liters <= 1000:
                 return await reply("Не записал: проверь заготовку и объём (записывают только Михаил и Тимофей, только основы для морса).")
@@ -2578,6 +2608,153 @@ async def on_ord_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str)
     view, kb = ord_view()
     await update.message.reply_text((f"➕ Добавлено: {', '.join(added)}\n\n" if added else "Эти позиции уже в списке.\n\n") + view, reply_markup=kb)
 
+# ---------- Системное → «Заявки настойки» (только админы) ----------
+# Заявки ресторанов на настойки: открытые и закрытые, отметки «Поставлена» и «Упакована».
+
+INF_ORD_LOG = _data("inf_orders.jsonl")          # журнал заявок (только дописывается)
+IO_RESTAURANTS = ["БМСК", "ПСК", "Воскрес"]
+
+def io_log(e: dict):
+    e["ts"] = now_local().strftime("%d.%m.%Y %H:%M:%S")
+    with open(INF_ORD_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(e, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    schedule_backup()
+
+def io_orders(closed: bool = None) -> list:
+    od = {}
+    for ln in _read_text(INF_ORD_LOG).splitlines():
+        e = _json(ln, {})
+        op, i = e.get("op"), e.get("id")
+        if op == "new" and i:
+            od[i] = {"id": i, "rest": e["rest"], "ts": e["ts"], "by": e.get("by", ""), "items": e["items"],
+                     "set": False, "pack": False, "closed": False}
+        elif op == "flag" and i in od:
+            od[i][e["f"]] = bool(e["v"])
+        elif op == "close" and i in od:
+            od[i]["closed"] = bool(e["v"])
+        elif op == "del":
+            od.pop(i, None)
+    out = sorted(od.values(), key=_hours_key)
+    return out if closed is None else [o for o in out if o["closed"] == closed]
+
+def io_total(o: dict) -> float:
+    return round(sum(l for _, l in o["items"]), 3)
+
+def io_text(o: dict) -> str:
+    lines = [f"📋 {o['rest']} · заявка от {o['ts'][:5]}"] + ([f"добавил: {o['by']}"] if o["by"] else []) + [
+        "", f"{'✅' if o['set'] else '⬜'} Поставлена    {'✅' if o['pack'] else '⬜'} Упакована", ""]
+    lines += [f"• {n} — {ru(l)} л ({bottles_text(l)})" for n, l in o["items"]]
+    t = io_total(o)
+    return "\n".join(lines + ["", f"Всего: {ru(t)} л ({bottles_text(t)})"])
+
+def io_kb(o: dict):
+    i, back = o["id"], "closed" if o["closed"] else "open"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{'✅' if o['set'] else '⬜'} Поставлена", callback_data=f"io|f|{i}|set"),
+         InlineKeyboardButton(f"{'✅' if o['pack'] else '⬜'} Упакована", callback_data=f"io|f|{i}|pack")],
+        [InlineKeyboardButton("🧮 Ингредиенты", callback_data=f"io|ing|{i}")],
+        [InlineKeyboardButton("↩️ Открыть снова" if o["closed"] else "🔒 Закрыть заявку", callback_data=f"io|c|{i}"),
+         InlineKeyboardButton("🗑 Удалить", callback_data=f"io|del|{i}")],
+        [InlineKeyboardButton("← К списку", callback_data=f"io|l|{back}")]])
+
+def io_home():
+    n_open, n_closed = len(io_orders(False)), len(io_orders(True))
+    return "📋 Заявки настойки", InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"📂 Открытые · {n_open}", callback_data="io|l|open"),
+         InlineKeyboardButton(f"🗄 Закрытые · {n_closed}", callback_data="io|l|closed")],
+        [InlineKeyboardButton("➕ Новая заявка", callback_data="io|new")],
+        [InlineKeyboardButton("← Назад", callback_data="inf|menu")]])
+
+def io_parse(text: str):
+    accepted, problems = {}, []
+    for line in text.splitlines():
+        clean = LIST_MARK_RE.sub("", line).strip().rstrip(" .,;")
+        if not clean:
+            continue
+        parsed = parse_item(clean)
+        if not parsed or parsed[1] <= 0:
+            problems.append(f"• {line.strip()} — не понял (нужны название и литры)")
+            continue
+        found = order_match(parsed[0])
+        if len(found) != 1:
+            problems.append(f"• {line.strip()} — " + ("уточни: " + " или ".join(found) if found else "нет такой настойки в каталоге"))
+        else:
+            accepted[found[0]] = accepted.get(found[0], 0) + parsed[1]
+    return accepted, problems
+
+async def on_io_button(q, ctx, d: str):
+    if q.from_user.id not in ADMIN_IDS:
+        return await q.answer("🔒 " + DENY_TEXT, show_alert=True)
+    ctx.user_data.pop("mode", None)
+    p = d.split("|")
+    act, arg = p[1], (p[2] if len(p) > 2 else "")
+    if act == "home":
+        t, kb = io_home()
+        return await q.edit_message_text(t, reply_markup=kb)
+    if act == "l":
+        closed = arg == "closed"
+        orders = io_orders(closed)
+        orders = orders[::-1] if closed else orders
+        rows = [[InlineKeyboardButton(f"{o['rest']} · {o['ts'][:5]} · {ru(io_total(o))} л {'📌' if o['set'] else '▫️'}{'📦' if o['pack'] else '▫️'}",
+                                      callback_data=f"io|o|{o['id']}")] for o in orders]
+        rows.append([InlineKeyboardButton("← Назад", callback_data="io|home")])
+        head = ("🗄 Закрытые заявки" if closed else "📂 Открытые заявки") + "\n📌 поставлена · 📦 упакована"
+        return await q.edit_message_text(head if orders else head + "\n\nПока пусто.", reply_markup=InlineKeyboardMarkup(rows))
+    if act == "new":
+        rows = [[InlineKeyboardButton(r, callback_data=f"io|r|{i}") for i, r in enumerate(IO_RESTAURANTS)],
+                [InlineKeyboardButton("✍️ Другой ресторан", callback_data="io|r|x")],
+                [InlineKeyboardButton("← Назад", callback_data="io|home")]]
+        return await q.edit_message_text("Для какого ресторана заявка?", reply_markup=InlineKeyboardMarkup(rows))
+    if act == "r":
+        if arg == "x":
+            ctx.user_data["mode"] = "io_rest"
+            return await q.message.reply_text("Напиши название ресторана:")
+        ctx.user_data.update(mode="io_items", io_rest=IO_RESTAURANTS[int(arg)])
+        return await q.message.reply_text(f"Заявка «{IO_RESTAURANTS[int(arg)]}». Пришли настойки: каждая с новой строки и литры.\n\nМалина на джине 6\nлимончелло 5")
+    o = next((x for x in io_orders() if x["id"] == arg), None)
+    if o is None:
+        t, kb = io_home()
+        return await q.edit_message_text("Такой заявки уже нет.\n\n" + t, reply_markup=kb)
+    if act == "f" and p[3] in ("set", "pack"):
+        io_log({"op": "flag", "id": arg, "f": p[3], "v": not o[p[3]], "by": ord_actor(q.from_user)})
+    elif act == "c":
+        io_log({"op": "close", "id": arg, "v": not o["closed"], "by": ord_actor(q.from_user)})
+    elif act == "del":
+        return await q.edit_message_text(f"Удалить заявку {o['rest']} от {o['ts'][:5]}?", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("Да, удалить", callback_data=f"io|delyes|{arg}"), InlineKeyboardButton("Отмена", callback_data=f"io|o|{arg}")]]))
+    elif act == "delyes":
+        io_log({"op": "del", "id": arg, "by": ord_actor(q.from_user)})
+        t, kb = io_home()
+        return await q.edit_message_text("🗑 Заявка удалена.\n\n" + t, reply_markup=kb)
+    elif act == "ing":
+        text = order_text("\n".join(f"{n} {ru(l)}" for n, l in o["items"]))
+        for ch in chunk_lines(text.split("\n")):
+            await q.message.reply_text(ch)
+        return
+    o = next((x for x in io_orders() if x["id"] == arg), o)
+    await q.edit_message_text(io_text(o), reply_markup=io_kb(o))
+
+async def on_io_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    if update.effective_user.id not in ADMIN_IDS:
+        ctx.user_data.pop("mode", None)
+        return
+    if ctx.user_data.get("mode") == "io_rest":
+        if not 2 <= len(text) <= 30:
+            return await update.message.reply_text("Название от 2 до 30 символов. Напиши ещё раз.")
+        ctx.user_data.update(mode="io_items", io_rest=text)
+        return await update.message.reply_text(f"Заявка «{text}». Пришли настойки: каждая с новой строки и литры.")
+    accepted, problems = io_parse(text)
+    if problems or not accepted:
+        return await update.message.reply_text("⚠️ Не сохранил, исправь и пришли список целиком:\n" + "\n".join(problems or ["• не нашёл ни одной настойки"]))
+    rid = os.urandom(3).hex()
+    io_log({"op": "new", "id": rid, "rest": ctx.user_data.get("io_rest", "?"), "items": [[n, l] for n, l in accepted.items()],
+            "by": ord_actor(update.effective_user)})
+    ctx.user_data.pop("mode", None)
+    o = next(x for x in io_orders() if x["id"] == rid)
+    await update.message.reply_text("✅ Заявка сохранена.\n\n" + io_text(o), reply_markup=io_kb(o))
+
 async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if section_open(uid):
@@ -2638,7 +2815,55 @@ WORKERS = {
 ACTIVITY_FILE = _data("activity_log.jsonl")
 HOURS_FILE = _data("work_hours.json")
 HOURS_LOG = _data("work_hours_log.jsonl")
-HOURLY_RATE = 200       # ₽ в час
+HOURLY_RATE = 200       # ₽ в час (по умолчанию)
+
+BASE_WORKERS = {k: dict(v) for k, v in WORKERS.items()}      # делают заготовки (учёт выработки)
+WORKERS_FILE = _data("workers.json")                           # профили, созданные в боте, и правки ставок
+_workers_mtime = 0.0
+
+def refresh_workers():
+    """WORKERS = Михаил и Тимофей + все, кто создал аккаунт в учёте часов (меняем словарь на месте)."""
+    global _workers_mtime
+    try:
+        mt = os.path.getmtime(WORKERS_FILE)
+    except OSError:
+        mt = -1.0
+    if mt == _workers_mtime:
+        return
+    _workers_mtime = mt
+    dyn = _json(_read_text(WORKERS_FILE), {}) if mt >= 0 else {}
+    WORKERS.clear()
+    WORKERS.update({k: dict(v) for k, v in BASE_WORKERS.items()})
+    for k, v in dyn.items():
+        if isinstance(v, dict):
+            WORKERS.setdefault(k, {}).update(v)
+
+def save_worker(key: str, **fields):
+    global _workers_mtime
+    dyn = _json(_read_text(WORKERS_FILE), {})
+    cur = dyn.setdefault(key, {})
+    for f, v in fields.items():
+        if f == "rates":
+            cur.setdefault("rates", {}).update(v)
+        else:
+            cur[f] = v
+    _write(WORKERS_FILE, json.dumps(dyn, ensure_ascii=False, indent=1))
+    _workers_mtime = 0.0
+    refresh_workers()
+    schedule_backup()
+
+def worker_key(uid: int):
+    """Ключ профиля в учёте часов (любой, у кого есть аккаунт)."""
+    refresh_workers()
+    return next((k for k, w in WORKERS.items() if w.get("id") == uid), None)
+
+def rate_of(key: str, ym: str = None) -> float:
+    """Ставка в час на указанный месяц: новая ставка действует с месяца, в котором её задали."""
+    ym = ym or now_local().strftime("%Y-%m")
+    rates = {m: r for m, r in (WORKERS.get(key, {}).get("rates") or {}).items() if m <= ym}
+    return rates[max(rates)] if rates else HOURLY_RATE
+
+refresh_workers()
 CUTOFF_HOUR = 6         # записи до 06:00 относятся к предыдущему дню (смена закончилась после полуночи)
 NO_ACCESS = "Доступ закрыт. Выбери свой профиль"
 
@@ -2746,6 +2971,8 @@ STATE_FILES = {            # что входит в резервную копи�
     "to_order.jsonl": lambda: ORDER_LOG,
     "reminders_state.json": lambda: REM_FILE,
     "guest_access.json": lambda: GUEST_FILE,
+    "workers.json": lambda: WORKERS_FILE,
+    "inf_orders.jsonl": lambda: INF_ORD_LOG,
 }
 
 def _read_text(path: str) -> str:
@@ -2840,6 +3067,16 @@ def apply_bundle(bundle: dict) -> str:
     plog = _merge_lines(local["prep_log.jsonl"], files.get("prep_log.jsonl", ""), _hours_key)
     if plog:
         _write(PREP_LOG, plog)
+    wl, wb = _json(local["workers.json"], {}), _json(files.get("workers.json", ""), {})
+    wm = {**wb, **wl}
+    for k in wb:
+        if k in wl:
+            wm[k] = {**wb[k], **wl[k], "rates": {**(wb[k].get("rates") or {}), **(wl[k].get("rates") or {})}}
+    if wm:
+        _write(WORKERS_FILE, json.dumps(wm, ensure_ascii=False, indent=1))
+    io_l = _merge_lines(local["inf_orders.jsonl"], files.get("inf_orders.jsonl", ""), _hours_key)
+    if io_l:
+        _write(INF_ORD_LOG, io_l)
     ol = _merge_lines(local["to_order.jsonl"], files.get("to_order.jsonl", ""), _hours_key)
     if ol:
         _write(ORDER_LOG, ol)
@@ -2944,7 +3181,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-af"
+BOT_VERSION = "2026-12-14-ah"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3036,12 +3273,12 @@ def stats_text(key: str, ym: str, now: datetime) -> str:
     days = sum(1 for h in ent.values() if h > 0)
     y, mo = int(ym[:4]), int(ym[5:])
     today = now.date()
-    lines = [f"📊 {WORKERS[key]['name']} — статистика",
+    lines = [f"📊 {WORKERS[key]['name']}{' · ' + WORKERS[key]['position'] if WORKERS[key].get('position') else ''} — статистика",
              f"Сегодня: {today.strftime('%d.%m.%Y')} ({WEEKDAYS[today.weekday()]})", ""]
     n10, n100 = days % 10, days % 100
     word = "смена" if n10 == 1 and n100 != 11 else "смены" if 2 <= n10 <= 4 and not 12 <= n100 <= 14 else "смен"
     lines.append(f"Отработано в {MONTHS_PREP[mo - 1]} {y}: {ru(total)} ч ({days} {word})")
-    lines.append(f"К выплате: {ru(total)} × {HOURLY_RATE} = {_money(total * HOURLY_RATE)}")
+    lines.append(f"К выплате: {ru(total)} × {rate_of(key, ym)} = {_money(total * rate_of(key, ym))}")
     if (today.year, today.month) == (y, mo):
         left = calendar.monthrange(y, mo)[1] - today.day
         lines.append(f"До конца месяца осталось дней: {left}")
@@ -3056,9 +3293,17 @@ def _shift_month(ym: str, delta: int) -> str:
         m -= 12; y += 1
     return f"{y}-{m:02d}"
 
-def profile_kb():
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(w["name"], callback_data=f"wh|pick|{k}") for k, w in WORKERS.items()]])
+def profile_kb(uid: int = 0):
+    refresh_workers()
+    btns = [InlineKeyboardButton(w["name"] + (f" · {w['position']}" if w.get("position") else ""), callback_data=f"wh|pick|{k}")
+            for k, w in WORKERS.items()]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    if uid in ADMIN_IDS and worker_key(uid) is None:
+        rows.append([InlineKeyboardButton("📝 Создать свой аккаунт", callback_data="wh|reg|-")])
+    return InlineKeyboardMarkup(rows)
+
+def reg_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📝 Создать аккаунт", callback_data="wh|reg|-")]])
 
 def worker_kb(key: str, view: bool = False):
     """view=True — админ смотрит чужой профиль: только статистика, без ввода и правок."""
@@ -3070,6 +3315,7 @@ def worker_kb(key: str, view: bool = False):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✍️ Ввести часы", callback_data=f"wh|in|{key}"),
          InlineKeyboardButton("📊 Статистика", callback_data=f"wh|stat|{key}")],
+        [InlineKeyboardButton("⚙️ Профиль", callback_data=f"wh|prof|{key}")],
         [InlineKeyboardButton("← Профили", callback_data="wh|profiles|-")],
     ])
 
@@ -3096,12 +3342,81 @@ async def _safe_edit(q, text, kb=None):
         pass       # «сообщение не изменилось» и т.п.
 
 def _owner_ok(key: str, uid: int) -> bool:
+    refresh_workers()
     return key in WORKERS and WORKERS[key]["id"] == uid
 
 async def hours_open(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    for k in ("wh_profile", "wh_pending"):
+    for k in ("wh_profile", "wh_pending", "reg", "mode"):
         ctx.user_data.pop(k, None)
-    await update.message.reply_text("⏱ Учёт рабочих часов. Выбери профиль:", reply_markup=profile_kb())
+    uid = update.effective_user.id
+    key = worker_key(uid)
+    if uid in ADMIN_IDS:
+        return await update.message.reply_text("⏱ Учёт часов. Выбери профиль:", reply_markup=profile_kb(uid))
+    if key:
+        ctx.user_data["wh_profile"] = key
+        return await update.message.reply_text(f"⏱ {WORKERS[key]['name']}. Выбери действие:", reply_markup=worker_kb(key))
+    await update.message.reply_text("⏱ Учёт часов\n\nУ тебя пока нет аккаунта. Создадим его: нужны имя, ставка в час и должность. "
+                                    "По ним считаются часы и зарплата. Чужие часы никто, кроме админов, не видит.", reply_markup=reg_kb())
+
+def _parse_rate(text: str):
+    t = re.sub(r"[^\d,.]", "", text).replace(",", ".")
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    return int(v) if v == int(v) and 0 < v <= 100000 else (v if 0 < v <= 100000 else None)
+
+async def on_reg_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    """Регистрация (имя → ставка → должность) и правка своего профиля."""
+    mode, uid, t = ctx.user_data.get("mode"), update.effective_user.id, text.strip()
+    reg = ctx.user_data.setdefault("reg", {})
+    ym = now_local().strftime("%Y-%m")
+    if mode == "reg_name":
+        if not 2 <= len(t) <= 30:
+            return await update.message.reply_text("Имя от 2 до 30 символов. Напиши ещё раз.")
+        reg["name"] = t
+        ctx.user_data["mode"] = "reg_rate"
+        return await update.message.reply_text("💰 Ставка в час, ₽ (например, 250):")
+    if mode == "reg_rate":
+        r = _parse_rate(t)
+        if r is None:
+            return await update.message.reply_text("Не понял ставку. Напиши число, например 250.")
+        reg["rate"] = r
+        ctx.user_data["mode"] = "reg_pos"
+        return await update.message.reply_text("💼 Должность (например, бармен):")
+    if mode == "reg_pos":
+        if not 2 <= len(t) <= 40:
+            return await update.message.reply_text("Должность от 2 до 40 символов. Напиши ещё раз.")
+        key = f"u{uid}"
+        save_worker(key, name=reg["name"], id=uid, position=t, rates={ym: reg["rate"]})
+        ctx.user_data.pop("mode", None)
+        ctx.user_data.pop("reg", None)
+        ctx.user_data["wh_profile"] = key
+        for admin in ADMIN_IDS:
+            try:
+                await ctx.bot.send_message(admin, f"🆕 Новый профиль в учёте часов: {reg['name']} · {t} · {reg['rate']} ₽/ч (ID {uid})")
+            except Exception:
+                pass
+        return await update.message.reply_text(f"✅ Аккаунт создан: {reg['name']} · {t} · {reg['rate']} ₽/ч\nТеперь можно вводить часы 👇",
+                                               reply_markup=worker_kb(key))
+    if mode == "wh_set":
+        key, field = worker_key(uid), ctx.user_data.get("wh_field")
+        if not key:
+            ctx.user_data.pop("mode", None)
+            return
+        if field == "rate":
+            r = _parse_rate(t)
+            if r is None:
+                return await update.message.reply_text("Не понял ставку. Напиши число, например 250.")
+            save_worker(key, rates={ym: r})
+            done = f"💰 Ставка {r} ₽/ч действует с текущего месяца, прошлые месяцы не меняются."
+        elif 2 <= len(t) <= 40:
+            save_worker(key, **{field: t})
+            done = "✅ Сохранено."
+        else:
+            return await update.message.reply_text("От 2 до 40 символов. Напиши ещё раз.")
+        ctx.user_data.pop("mode", None)
+        await update.message.reply_text(done, reply_markup=worker_kb(key))
 
 async def on_hours_button(q, ctx, d: str):
     parts = d.split("|")
@@ -3109,13 +3424,23 @@ async def on_hours_button(q, ctx, d: str):
     key = parts[2] if len(parts) > 2 else "-"
     arg = parts[3] if len(parts) > 3 else None
     uid = q.from_user.id
+    refresh_workers()
+    if action == "reg":
+        if worker_key(uid):
+            k = worker_key(uid)
+            return await _safe_edit(q, f"⏱ {WORKERS[k]['name']}. Выбери действие:", worker_kb(k))
+        ctx.user_data.update(mode="reg_name", reg={})
+        return await q.message.reply_text("📝 Как тебя записать? Напиши имя (например, Анна).")
     if action == "profiles":
         ctx.user_data.pop("mode", None)
-        return await _safe_edit(q, "⏱ Учёт рабочих часов. Выбери профиль:", profile_kb())
+        if uid in ADMIN_IDS:
+            return await _safe_edit(q, "⏱ Учёт часов. Выбери профиль:", profile_kb(uid))
+        k = worker_key(uid)
+        return await _safe_edit(q, f"⏱ {WORKERS[k]['name']}. Выбери действие:" if k else "⏱ Учёт часов", worker_kb(k) if k else reg_kb())
     owner = _owner_ok(key, uid)
     if not owner and not (key in WORKERS and uid in ADMIN_IDS):       # чужой профиль: смотреть могут только админы
         ctx.user_data.pop("mode", None)
-        return await q.message.reply_text(NO_ACCESS, reply_markup=profile_kb())
+        return await q.message.reply_text(NO_ACCESS, reply_markup=profile_kb(uid) if uid in ADMIN_IDS else (worker_kb(worker_key(uid)) if worker_key(uid) else reg_kb()))
     now = now_local()
     name = WORKERS[key]["name"]
     view = not owner
@@ -3123,10 +3448,22 @@ async def on_hours_button(q, ctx, d: str):
         ctx.user_data.pop("mode", None)
         return await q.message.reply_text("👁 Чужие часы можно только смотреть.", reply_markup=worker_kb(key, True))
 
+    if action == "prof":
+        w = WORKERS[key]
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Имя", callback_data=f"wh|setf|{key}|name"),
+                                    InlineKeyboardButton("✏️ Должность", callback_data=f"wh|setf|{key}|position"),
+                                    InlineKeyboardButton("✏️ Ставка", callback_data=f"wh|setf|{key}|rate")],
+                                   [InlineKeyboardButton("← Меню", callback_data=f"wh|menu|{key}")]])
+        return await _safe_edit(q, f"⚙️ Профиль\n\n👤 Имя: {w['name']}\n💼 Должность: {w.get('position') or '—'}\n💰 Ставка: {rate_of(key)} ₽/ч (действует с текущего месяца)", kb)
+    if action == "setf" and arg in ("name", "position", "rate"):
+        ctx.user_data.update(mode="wh_set", wh_field=arg, wh_profile=key)
+        return await q.message.reply_text({"name": "Новое имя:", "position": "Новая должность:", "rate": "Новая ставка в час, ₽:"}[arg])
+
     if action in ("pick", "menu"):
         ctx.user_data.pop("mode", None)
         ctx.user_data["wh_profile"] = key
-        title = f"👁 Просмотр: {name}. Выбери действие:" if view else f"⏱ {name}. Выбери действие:"
+        meta = f" · {w.get('position') or '—'} · {rate_of(key)} ₽/ч" if (w := WORKERS[key]) and view else ""
+        title = f"👁 Просмотр: {name}{meta}. Выбери действие:" if view else f"⏱ {name}. Выбери действие:"
         return await _safe_edit(q, title, worker_kb(key, view))
 
     if action == "in":
@@ -3201,7 +3538,7 @@ def _deleted_text(key: str, date_iso: str, old) -> str:
     ym = date_iso[:7]
     total = sum(month_entries(load_hours(), key, ym).values())
     return (f"🗑 Удалено: {_fmt_date(date_iso)} (было {ru(old)} ч)\n"
-            f"За {MONTHS_NOM[int(ym[5:]) - 1].lower()}: {ru(total)} ч = {_money(total * HOURLY_RATE)}")
+            f"За {MONTHS_NOM[int(ym[5:]) - 1].lower()}: {ru(total)} ч = {_money(total * rate_of(key, ym))}")
 
 def _zero_hours(key: str, uid: int, date_iso: str, raw: str) -> str:
     """Ввели 0 часов: день удаляется целиком."""
@@ -3215,7 +3552,7 @@ def _saved_text(key: str, date_iso: str, hours: float, now: datetime) -> str:
     ym = date_iso[:7]
     total = sum(month_entries(load_hours(), key, ym).values())
     return (f"✅ Записано: {_fmt_date(date_iso)} — {ru(hours)} ч\n"
-            f"За {MONTHS_NOM[int(ym[5:]) - 1].lower()}: {ru(total)} ч = {_money(total * HOURLY_RATE)}")
+            f"За {MONTHS_NOM[int(ym[5:]) - 1].lower()}: {ru(total)} ч = {_money(total * rate_of(key, ym))}")
 
 async def hours_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     uid = update.effective_user.id
@@ -3289,10 +3626,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
 
     if is_guest(update.effective_user.id):
-        if text in GUEST_HIDDEN:
+        if text in GUEST_CLOSED:
             ctx.user_data.pop("mode", None)
-            return await update.message.reply_text("🔒 Это недоступно в гостевом доступе.", reply_markup=main_reply_kb())
-        if ctx.user_data.get("mode") not in (None, "calc", "msg_admin"):
+            return await update.message.reply_text("🔒 " + DENY_TEXT, reply_markup=main_reply_kb())
+        gm = ctx.user_data.get("mode")
+        if gm not in (None, "calc", "msg_admin") and not str(gm).startswith(("wh_", "reg_")):
             ctx.user_data.pop("mode", None)
 
     if text == BTN_COCKTAILS:
@@ -3311,6 +3649,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if text == BTN_HOURS:
         ctx.user_data.pop("mode", None)
         return await hours_open(update, ctx)
+
+    if text == BTN_INFLIST:
+        return await open_inf_list(update, ctx)
+
+    if text == BTN_CONTACT:
+        ctx.user_data["mode"] = "msg_admin"
+        return await update.message.reply_text("✉️ Пиши сообщение: оно уйдёт админу. Можно несколько подряд. "
+                                               "Чтобы закончить, выбери любой раздел.", reply_markup=main_reply_kb())
 
     if text == BTN_ORD:
         return await open_orders(update, ctx)
@@ -3333,6 +3679,12 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # ---------- учёт рабочих часов ----------
     if mode in ("wh_in", "wh_edit", "wh_edit_val"):
         return await hours_text(update, ctx, text)
+
+    if mode in ("io_rest", "io_items"):
+        return await on_io_text(update, ctx, text)
+
+    if mode in ("reg_name", "reg_rate", "reg_pos", "wh_set"):
+        return await on_reg_text(update, ctx, text)
 
     if mode == "msg_admin":
         return await send_admin_message(update, ctx, text)
@@ -3541,11 +3893,11 @@ BTN_PREFIXES = [
     ("rev|view|", "📂 Открыл ревизию"), ("rev|delask|", "🗑 Хочет удалить ревизию"), ("rev|delyes|", "🗑 УДАЛИЛ ревизию"),
     ("amb|", "❓ Уточнил позицию"), ("wh|in", "⏱ Нажал «Ввести часы»"), ("wh|stat", "⏱ Смотрит статистику часов"),
     ("wh|edit", "⏱ Открыл правку дат"), ("wh|delyes", "🗑 Удалил день часов"), ("wh|", "⏱ Часы (кнопка)"),
-    ("ord|", "🛒 Нужно заказать (кнопка)"), ("alc|", "🍷 Алкоголь (кнопка)"), ("prep|", "🥫 Заготовки (кнопка)"), ("card|", "🍸 Открыл коктейль"), ("list|", "🍸 Список коктейлей"), ("acc|", "🔔 Решение по доступу"),
+    ("io|", "📋 Заявки настойки (кнопка)"), ("ord|", "🛒 Нужно заказать (кнопка)"), ("alc|", "🍷 Алкоголь (кнопка)"), ("prep|", "🥫 Заготовки (кнопка)"), ("card|", "🍸 Открыл коктейль"), ("list|", "🍸 Список коктейлей"), ("acc|", "🔔 Решение по доступу"),
 ]
 MODE_NAMES = {"rev": "✍️ Ввод в ревизию", "wh_in": "⏱ Ввод часов", "wh_edit": "⏱ Правка часов", "wh_edit_val": "⏱ Правка часов",
               "calc": "🧮 Расчёт", "inf_search": "🔎 Поиск настойки", "inf_vol": "🧪 Объём настойки",
-              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки", "ed_text": "✏️ Редактор рецептур", "ed_photo": "📷 Фото коктейля", "ord_add": "🛒 Добавление в заказ"}
+              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки", "ed_text": "✏️ Редактор рецептур", "ed_photo": "📷 Фото коктейля", "ord_add": "🛒 Добавление в заказ", "msg_admin": "📨 Сообщение админу", "io_rest": "📋 Заявка настойки", "io_items": "📋 Заявка настойки", "reg_name": "📝 Регистрация в учёте часов", "reg_rate": "📝 Регистрация в учёте часов", "reg_pos": "📝 Регистрация в учёте часов", "wh_set": "⚙️ Профиль часов"}
 _act_writes = {"n": 0}
 
 def log_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3640,13 +3992,19 @@ def _who(user) -> str:
 
 async def send_admin_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     user = update.effective_user
-    ctx.user_data.pop("mode", None)
+    if is_full(user.id):
+        tag, kb = " [полный доступ]", InlineKeyboardMarkup([[InlineKeyboardButton("💬 Ответить", callback_data=f"acc|re|{user.id}")]])
+    elif is_guest(user.id):
+        tag, kb = " [гость]", InlineKeyboardMarkup([[InlineKeyboardButton("💬 Ответить", callback_data=f"acc|re|{user.id}"),
+                                                     InlineKeyboardButton("✅ Полный доступ", callback_data=f"acc|full|{user.id}")]])
+    else:
+        tag, kb = "", access_kb(user.id, reply=True)
     for admin in ADMIN_IDS:
         try:
-            await ctx.bot.send_message(admin, f"✉️ Сообщение от {_who(user)}:\n\n{text[:1500]}", reply_markup=access_kb(user.id, reply=True))
+            await ctx.bot.send_message(admin, f"✉️ Сообщение от {_who(user)}{tag}:\n\n{text[:1500]}", reply_markup=kb)
         except Exception as e:
             print(f"[доступ] не удалось написать админу {admin}: {e}")
-    await update.message.reply_text("✅ Отправлено админу. Ответ придёт сюда.")
+    await update.message.reply_text("✅ Отправлено админу. Ответ придёт сюда. Можно написать ещё.")
 
 async def gatekeeper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Пропускает только одобренных (полный или гостевой доступ). Остальным отвечает и останавливает обработку."""

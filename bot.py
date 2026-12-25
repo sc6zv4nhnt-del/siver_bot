@@ -2983,7 +2983,14 @@ def refresh_workers():
     if mt == _workers_mtime:
         return
     _workers_mtime = mt
-    dyn = _json(_read_text(WORKERS_FILE), {}) if mt >= 0 else {}
+    dyn = {}
+    if mt >= 0:                      # свой разбор: функция вызывается при импорте, когда общие помощники ниже ещё не определены
+        try:
+            with open(WORKERS_FILE, encoding="utf-8") as f:
+                dyn = json.load(f)
+            dyn = dyn if isinstance(dyn, dict) else {}
+        except Exception:
+            dyn = {}
     WORKERS.clear()
     WORKERS.update({k: dict(v) for k, v in BASE_WORKERS.items()})
     for k, v in dyn.items():
@@ -3333,7 +3340,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-ai"
+BOT_VERSION = "2026-12-14-aj"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):

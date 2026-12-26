@@ -676,9 +676,11 @@ BTN_PREPS = "🥫 Заготовки"
 BTN_ALC = "🍷 Алкоголь"
 BTN_ORD = "🛒 Нужно заказать"
 BTN_INFLIST = "🧪 Список настоек"
+BTN_FORMS = "📝 Бланки заявок"
 BTN_ADM_INF = "🧪 Настойки"
 BTN_ADM_CALC = "🧾 Калькулятор заказов"
 BTN_ADM_IO = "📋 Заявки настойки"
+BTN_PROD = "🧪 Производство"
 BTN_CONTACT = "📨 Связь с администратором"
 DENY_TEXT = "Недостаточно доступа, обратитесь к администратору."
 BTN_NASTOYKI = "⚙️ Системное"
@@ -690,9 +692,9 @@ def main_reply_kb():
     rows = [[KeyboardButton(BTN_COCKTAILS), KeyboardButton(BTN_INFLIST)],
             [KeyboardButton(BTN_CALC), KeyboardButton(BTN_ALC)],
             [KeyboardButton(BTN_PREPS), KeyboardButton(BTN_ORD)],
-            [KeyboardButton(BTN_HOURS)]]
+            [KeyboardButton(BTN_HOURS), KeyboardButton(BTN_FORMS)]]
     if _cur_uid.get() in ADMIN_IDS:
-        rows += [[KeyboardButton(BTN_ADM_INF), KeyboardButton(BTN_ADM_CALC)], [KeyboardButton(BTN_ADM_IO)]]
+        rows.append([KeyboardButton(BTN_PROD)])
     if MINIAPP_URL and not is_guest(_cur_uid.get()):
         rows.append([KeyboardButton("📱 Приложение", web_app=WebAppInfo(MINIAPP_URL))])
     rows.append([KeyboardButton(BTN_REV), KeyboardButton(BTN_NASTOYKI)])
@@ -782,7 +784,7 @@ def start_dashboard(user) -> str:
         lines.append(f"🥫 Моя выработка за месяц: {ru(round(liters, 2))} л")
     return "\n".join(lines + ["", "Выбери раздел внизу 👇"])
 
-GUEST_CLOSED = {BTN_REV, BTN_PREPS, BTN_ORD, BTN_NASTOYKI, "📱 Приложение"}      # закрытые для гостей разделы
+GUEST_CLOSED = {BTN_FORMS, BTN_REV, BTN_PREPS, BTN_ORD, BTN_NASTOYKI, "📱 Приложение"}      # закрытые для гостей разделы
 GUEST_OK_CB = ("card|", "calc|", "list|", "alc|", "noop", "wh|", "msg|")
 WRITE_ADMIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("✉️ Написать админу", callback_data="msg|admin")]])
 
@@ -846,6 +848,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if d.startswith("oq|"):
         return await on_oq_button(q, ctx, d)
+
+    if d.startswith("frm|"):
+        return await on_form_button(q, ctx, d)
+
+    if d.startswith("prod|"):
+        return await on_prod_button(q, ctx, d)
 
     if d.startswith("usr|"):
         return await on_usr_button(q, ctx, d)
@@ -1395,7 +1403,7 @@ INFUSIONS_FILE = "infusions.json"
 INFUSIONS = {}
 _inf_mtime = 0.0
 _inf_error = None
-INF_PAGE = 8
+INF_PAGE = 16
 
 def refresh_infusions():
     global INFUSIONS, _inf_mtime, _inf_error
@@ -1780,11 +1788,21 @@ def inf_search(query: str):
     return found
 
 def inf_kb(names, page=0, paged=True):
-    rows = []
+    rows, row = [], []
     chunk = names[page * INF_PAGE:(page + 1) * INF_PAGE] if paged else names[:INF_PAGE * 2]
     for n in chunk:
-        rows.append([InlineKeyboardButton(f"{INFUSIONS[n].get('emoji', '🧪')} {n}",
-                                          callback_data=f"inf|pick|{inf_id(n)}")])
+        label = f"{INFUSIONS[n].get('emoji', '🧪')} {n}"
+        btn = InlineKeyboardButton(label, callback_data=f"inf|pick|{inf_id(n)}")
+        if len(label) > 15:                      # длинное — на всю ширину
+            rows += ([row] if row else []) + [[btn]]
+            row = []
+            continue
+        row.append(btn)
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
     if paged and len(names) > INF_PAGE:
         nav = []
         if page > 0:
@@ -1794,7 +1812,7 @@ def inf_kb(names, page=0, paged=True):
             nav.append(InlineKeyboardButton("▶️", callback_data=f"inf|page|{page + 1}"))
         rows.append(nav)
     if paged:
-        rows.append([InlineKeyboardButton("← Назад", callback_data="inf|menu")])
+        rows.append([InlineKeyboardButton("← Назад", callback_data="prod|home")])
     if not paged:
         rows.append([InlineKeyboardButton("📋 Весь список", callback_data="inf|page|0")])
     return InlineKeyboardMarkup(rows)
@@ -1972,7 +1990,7 @@ async def order_finish(message, ctx, kind: str, accepted: dict, extra: dict = No
     ctx.user_data.pop("oq", None)
     ctx.user_data.pop("mode", None)
     if kind == "calc":
-        back = InlineKeyboardMarkup([[InlineKeyboardButton("← Назад", callback_data="inf|menu")]])
+        back = InlineKeyboardMarkup([[InlineKeyboardButton("← Назад", callback_data="prod|home")]])
         chunks = chunk_lines(order_calc(accepted).split("\n"))
         for i, ch in enumerate(chunks):
             await message.reply_text(ch, reply_markup=back if i == len(chunks) - 1 else None)
@@ -2409,7 +2427,8 @@ def rem_text(wd: int, remaining: list) -> str:
     return head + "\n" + "\n".join(f"{TASKS[t][0]} — до {TASKS[t][1]}:00" for t in remaining)
 
 def rem_kb(remaining: list):
-    return InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ Уже заказал: {TASKS[t][0]}", callback_data=f"rem|done|{t}")] for t in remaining])
+    return InlineKeyboardMarkup([[InlineKeyboardButton(f"📝 Бланк: {TASKS[t][0]}", callback_data=f"frm|fill|{t}"),
+                                  InlineKeyboardButton("✅ Уже заказал", callback_data=f"rem|done|{t}")] for t in remaining])
 
 def rem_recipients() -> list:
     return sorted((ADMIN_IDS | STATIC_ALLOWED | load_allowed()) - load_banned())
@@ -2545,7 +2564,7 @@ def seed_prep_log():
             prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
 
 VERSION_FILE = _data("notified_version.json")
-UPDATE_NOTE = "Добавил крепкий алкоголь и цены в меню"
+UPDATE_NOTE = "Добавил бланки заявок и раздел «Производство»"
 
 async def notify_update(app):
     """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
@@ -2893,17 +2912,15 @@ def io_label(f: dict) -> str:
 
 def io_text(o: dict) -> str:
     st, pk, n = io_progress(o)
-    lines = [f"📋 {o['rest']} · заявка от {o['ts'][:5]}"] + ([f"добавил: {o['by']}"] if o["by"] else []) + [
-        "", "⬜ не начата · 📌 поставлена · 📦 упакована", ""]
-    for k, (name, l) in enumerate(o["items"]):
-        lines.append(f"{name} — {ru(l)} л · {io_label(o['flags'].get(k, {}))}")
-    return "\n".join(lines + ["", f"Всего: {ru(io_total(o))} л", f"Поставлено {st}/{n} · упаковано {pk}/{n}"])
+    return "\n".join([f"📋 {o['rest']} · заявка от {o['ts'][:5]}"] + ([f"добавил: {o['by']}"] if o["by"] else []) + [
+        "", f"Всего: {ru(io_total(o))} л · позиций: {n}", f"Поставлено {st}/{n} · упаковано {pk}/{n}", "",
+        "⬜ не начата · 📌 поставлена · 📦 упакована"])
 
 def io_kb(o: dict):
     i, back = o["id"], "closed" if o["closed"] else "open"
     st, pk, n = io_progress(o)
-    rows = [[InlineKeyboardButton(f"{name[:24]} · {io_label(o['flags'].get(k, {}))}", callback_data=f"io|if|{i}|{k}|cyc")]
-            for k, (name, _) in enumerate(o["items"])]
+    rows = [[InlineKeyboardButton(f"{io_label(o['flags'].get(k, {}))[0]} {name} · {ru(l)} л", callback_data=f"io|if|{i}|{k}|cyc")]
+            for k, (name, l) in enumerate(o["items"])]
     rows += [[InlineKeyboardButton("📌 Все поставлены", callback_data=f"io|all|{i}|set"),
               InlineKeyboardButton("📦 Все упакованы", callback_data=f"io|all|{i}|pack")],
              [InlineKeyboardButton("🧮 Ингредиенты", callback_data=f"io|ing|{i}")],
@@ -2918,7 +2935,7 @@ def io_home():
         [InlineKeyboardButton(f"📂 Открытые · {n_open}", callback_data="io|l|open"),
          InlineKeyboardButton(f"🗄 Закрытые · {n_closed}", callback_data="io|l|closed")],
         [InlineKeyboardButton("➕ Новая заявка", callback_data="io|new")],
-        [InlineKeyboardButton("← Назад", callback_data="inf|menu")]])
+        [InlineKeyboardButton("← Назад", callback_data="prod|home")]])
 
 def io_parse(text: str):
     accepted, problems = {}, []
@@ -2949,8 +2966,9 @@ async def on_io_button(q, ctx, d: str):
     if act == "l":
         closed = arg == "closed"
         orders = io_orders(closed)
-        orders = orders[::-1] if closed else orders
-        rows = [[InlineKeyboardButton(f"{o['rest']} · {o['ts'][:5]} · {ru(io_total(o))} л · 📌{io_progress(o)[0]}/{io_progress(o)[2]} 📦{io_progress(o)[1]}/{io_progress(o)[2]}",
+        ready = lambda o: io_progress(o)[1] == io_progress(o)[2]
+        orders = orders[::-1] if closed else sorted(orders, key=lambda o: not ready(o))     # готовые к отправке — первыми
+        rows = [[InlineKeyboardButton(f"{'✅ ' if not closed and ready(o) else ''}{o['rest']} · {o['ts'][:5]} · {ru(io_total(o))} л · 📌{io_progress(o)[0]}/{io_progress(o)[2]} 📦{io_progress(o)[1]}/{io_progress(o)[2]}",
                                       callback_data=f"io|o|{o['id']}")] for o in orders]
         rows.append([InlineKeyboardButton("← Назад", callback_data="io|home")])
         head = ("🗄 Закрытые заявки" if closed else "📂 Открытые заявки") + "\n📌 поставлена · 📦 упакована"
@@ -3116,6 +3134,185 @@ async def on_usr_button(q, ctx, d: str):
         return await q.message.reply_text(f"✉️ Напиши текст. Он уйдёт пользователю {uid} от имени бота.")
     t, kb = usr_card(uid)
     await q.edit_message_text(t, reply_markup=kb)
+
+# ---------- бланки заявок: склад, цех, пиво ----------
+FORMS_FILE = _data("order_forms.json")       # {"stock": {"items": [...], "last": {...}}, ...}
+FORM_NAMES = {"stock": "📦 Склад", "shop": "🏭 Цех", "beer": "🍺 Пиво"}
+FORM_SEED = {"stock": ["Молоко 3,2 %", "Кола стекло", "Тоник", "Сок яблоко"]}
+FORM_QUICK = ["1", "2", "3", "4", "6", "12", "24"]
+
+def forms_load() -> dict:
+    d = _json(_read_text(FORMS_FILE), {})
+    for k in FORM_NAMES:
+        d.setdefault(k, {"items": list(FORM_SEED.get(k, [])), "last": {}})
+    return d
+
+def forms_save(d: dict):
+    _write(FORMS_FILE, json.dumps(d, ensure_ascii=False, indent=1))
+    schedule_backup()
+
+def forms_home():
+    return "📝 Бланки заявок. Куда заказываем?", InlineKeyboardMarkup(
+        [[InlineKeyboardButton(n, callback_data=f"frm|open|{k}") for k, n in FORM_NAMES.items()]])
+
+def form_card(k: str, uid: int):
+    items = forms_load()[k]["items"]
+    lines = [f"{FORM_NAMES[k]} · бланк, позиций: {len(items)}", ""] + ([f"• {i}" for i in items] or ["Бланк пока пустой."])
+    rows = [[InlineKeyboardButton("✍️ Заполнить заявку", callback_data=f"frm|fill|{k}")]] if items else []
+    if uid in ADMIN_IDS:
+        rows.append([InlineKeyboardButton("✏️ Редактировать бланк", callback_data=f"frm|edit|{k}")])
+    rows.append([InlineKeyboardButton("← Назад", callback_data="frm|home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+def form_question(st: dict):
+    i, name = st["i"], st["items"][st["i"]]
+    last = st["last"].get(name)
+    text = f"{FORM_NAMES[st['k']]} · {i + 1} из {len(st['items'])}\n\n{name}\n\nСколько? Нажми число или напиши своё."
+    if name in st["vals"]:
+        text += f"\nСейчас: {st['vals'][name]}"
+    rows = [[InlineKeyboardButton(v, callback_data=f"frm|q|{i}|{v}") for v in FORM_QUICK]]
+    if last:
+        rows.append([InlineKeyboardButton(f"🔁 Как в прошлый раз: {last[:20]}", callback_data=f"frm|last|{i}")])
+    rows.append(([InlineKeyboardButton("⬅️ Назад", callback_data=f"frm|back|{i}")] if i else [])
+                + [InlineKeyboardButton("⏭ Не нужно", callback_data=f"frm|skip|{i}")])
+    rows.append([InlineKeyboardButton("✅ Закончить", callback_data="frm|end")])
+    return text, InlineKeyboardMarkup(rows)
+
+async def form_finish(message, ctx):
+    st = ctx.user_data.pop("frm", None)
+    ctx.user_data.pop("mode", None)
+    if not st:
+        return
+    k = st["k"]
+    lines = [f"{n} - {st['vals'][n]}" for n in st["items"] if n in st["vals"]] + st["extra"]
+    if not lines:
+        return await message.reply_text("Ничего не выбрано, заявка пустая.")
+    d = forms_load()
+    d[k]["last"].update(st["vals"])
+    forms_save(d)
+    await message.reply_text("Готовая заявка. Нажми на текст, чтобы скопировать 👇")
+    await message.reply_text(f"<pre>{_hesc(chr(10).join(lines))}</pre>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+        [[InlineKeyboardButton(f"✅ Уже заказал: {FORM_NAMES[k]}", callback_data=f"rem|done|{k}")],
+         [InlineKeyboardButton("✍️ Заполнить заново", callback_data=f"frm|fill|{k}")]]))
+
+async def form_step(message, ctx, edit=None):
+    """Следующий вопрос или итог."""
+    st = ctx.user_data["frm"]
+    if st["i"] >= len(st["items"]):
+        ctx.user_data["mode"] = "frm_fill"          # можно дописать то, чего нет в бланке
+        text = "Бланк пройден. Если нужно что-то ещё, напиши (например: Лёд - 5). Или заверши."
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Показать заявку", callback_data="frm|end")],
+                                   [InlineKeyboardButton("⬅️ Назад", callback_data=f"frm|back|{st['i']}")]])
+    else:
+        ctx.user_data["mode"] = "frm_fill"
+        text, kb = form_question(st)
+    if edit:
+        await edit.edit_message_text(text, reply_markup=kb)
+    else:
+        await message.reply_text(text, reply_markup=kb)
+
+async def on_form_button(q, ctx, d: str):
+    p = d.split("|")
+    act = p[1]
+    if act == "home":
+        ctx.user_data.pop("mode", None)
+        t, kb = forms_home()
+        return await q.edit_message_text(t, reply_markup=kb)
+    if act in ("open", "fill", "edit"):
+        k = p[2]
+        if k not in FORM_NAMES:
+            return
+        ctx.user_data.pop("mode", None)
+        if act == "open":
+            t, kb = form_card(k, q.from_user.id)
+            return await q.edit_message_text(t, reply_markup=kb)
+        data = forms_load()[k]
+        if act == "edit":
+            if q.from_user.id not in ADMIN_IDS:
+                return await q.answer("🔒 " + DENY_TEXT, show_alert=True)
+            ctx.user_data.update(mode="frm_edit", frm_key=k)
+            body = "\n".join(data["items"]) or "Молоко 3,2 %\nТоник"
+            return await q.message.reply_text(
+                f"✏️ {FORM_NAMES[k]}: пришли весь список позиций, каждая с новой строки. Текущий можно скопировать:\n\n<pre>{_hesc(body)}</pre>",
+                parse_mode="HTML")
+        if not data["items"]:
+            return await q.message.reply_text("Бланк пока пустой, его заполняет админ.")
+        ctx.user_data["frm"] = {"k": k, "i": 0, "items": data["items"], "last": data["last"], "vals": {}, "extra": []}
+        return await form_step(q.message, ctx)
+    st = ctx.user_data.get("frm")
+    if not st:
+        return await q.edit_message_text("Эта заявка уже закрыта. Открой «📝 Бланки заявок».")
+    if act == "end":
+        return await form_finish(q.message, ctx)
+    i = int(p[2])
+    if act == "back":
+        st["i"] = max(0, i - 1)
+    else:
+        if i != st["i"] or i >= len(st["items"]):
+            return                                   # повторное нажатие на старый вопрос
+        name = st["items"][i]
+        if act == "q":
+            st["vals"][name] = p[3]
+        elif act == "last":
+            st["vals"][name] = st["last"].get(name, "")
+        elif act == "skip":
+            st["vals"].pop(name, None)
+        st["i"] = i + 1
+    await form_step(q.message, ctx, edit=q)
+
+async def on_form_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    if ctx.user_data.get("mode") == "frm_edit":
+        k = ctx.user_data.get("frm_key")
+        if update.effective_user.id not in ADMIN_IDS or k not in FORM_NAMES:
+            ctx.user_data.pop("mode", None)
+            return
+        items = [re.sub(r"\s+[-—–]\s*\d+([.,]\d+)?$", "", LIST_MARK_RE.sub("", ln).strip()) for ln in text.splitlines()]
+        items = list(dict.fromkeys(i for i in items if i))
+        if not items:
+            return await update.message.reply_text("Список пустой, бланк не изменил.")
+        d = forms_load()
+        d[k]["items"] = items
+        forms_save(d)
+        ctx.user_data.pop("mode", None)
+        t, kb = form_card(k, update.effective_user.id)
+        return await update.message.reply_text("✅ Бланк сохранён.\n\n" + t, reply_markup=kb)
+    st = ctx.user_data.get("frm")
+    if not st:
+        ctx.user_data.pop("mode", None)
+        return
+    if st["i"] >= len(st["items"]):
+        st["extra"] += [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return await update.message.reply_text("➕ Добавил.", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✅ Показать заявку", callback_data="frm|end")]]))
+    name = st["items"][st["i"]]
+    if text in ("0", "-"):
+        st["vals"].pop(name, None)
+    else:
+        st["vals"][name] = text[:30]
+    st["i"] += 1
+    await form_step(update.message, ctx)
+
+def prod_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton(BTN_ADM_INF, callback_data="prod|inf")],
+                                 [InlineKeyboardButton(BTN_ADM_CALC, callback_data="prod|calc")],
+                                 [InlineKeyboardButton(BTN_ADM_IO, callback_data="prod|io")]])
+
+async def on_prod_button(q, ctx, d: str):
+    if q.from_user.id not in ADMIN_IDS:
+        return await q.answer("🔒 " + DENY_TEXT, show_alert=True)
+    ctx.user_data.pop("mode", None)
+    act = d.split("|")[1]
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("← Назад", callback_data="prod|home")]])
+    if act == "inf":
+        refresh_infusions()
+        return await q.edit_message_text(f"🧪 Настойки · {len(INFUSIONS)}. Выбери 👇", reply_markup=inf_kb(list(INFUSIONS), 0))
+    if act == "calc":
+        ctx.user_data["mode"] = "inf_order"
+        return await q.edit_message_text(ORDER_HINT, reply_markup=back)
+    if act == "io":
+        t, kb = io_home()
+        return await q.edit_message_text(t, reply_markup=kb)
+    await q.edit_message_text("🧪 Производство", reply_markup=prod_kb())
 
 async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -3341,6 +3538,7 @@ STATE_FILES = {            # что входит в резервную копи�
     "reminders_state.json": lambda: REM_FILE,
     "guest_access.json": lambda: GUEST_FILE,
     "banned.json": lambda: BAN_FILE,
+    "order_forms.json": lambda: FORMS_FILE,
     "workers.json": lambda: WORKERS_FILE,
     "inf_orders.jsonl": lambda: INF_ORD_LOG,
 }
@@ -3431,7 +3629,7 @@ def apply_bundle(bundle: dict) -> str:
                                     ensure_ascii=False, indent=2))
 
     # доступы: из копии только если на диске их нет (чтобы не вернуть удалённых)
-    for name in ("access.json", "section_access.json", "notified_version.json", "recipe_edits.json", "reminders_state.json", "guest_access.json", "banned.json"):
+    for name in ("access.json", "section_access.json", "notified_version.json", "recipe_edits.json", "reminders_state.json", "guest_access.json", "banned.json", "order_forms.json"):
         if not local[name] and files.get(name):
             _write(STATE_FILES[name](), files[name])
     plog = _merge_lines(local["prep_log.jsonl"], files.get("prep_log.jsonl", ""), _hours_key)
@@ -3482,14 +3680,18 @@ async def _do_backup():
             try:
                 msg = await _APP.bot.send_document(
                     admin, io.BytesIO(raw), filename="bot_state.json",
-                    caption=f"💾 Копия данных бота · {datetime.now().strftime('%d.%m %H:%M')}", disable_notification=True)
+                    caption=f"💾 Копия данных бота · {now_local().strftime('%d.%m %H:%M')}", disable_notification=True)
                 if not _restore_ok:           # не закрепляем поверх копии, которую ещё не прочитали
                     continue
                 await _APP.bot.pin_chat_message(admin, msg.message_id, disable_notification=True)
                 prev = _last_pin.get(admin)
                 _last_pin[admin] = msg.message_id
-                if prev:
+                if prev:                       # новая уже закреплена — старую убираем из чата
                     await _APP.bot.unpin_chat_message(admin, message_id=prev)
+                    try:
+                        await _APP.bot.delete_message(admin, prev)
+                    except Exception as e:     # старше 48 часов Telegram удалить не даёт
+                        print(f"[копия] старую копию удалить не вышло: {e}")
             except Exception as e:
                 print(f"[копия] не удалось отправить/закрепить у админа {admin}: {e}")
         if not _backup_dirty:                 # пока отправляли, ничего нового не записали
@@ -3551,7 +3753,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-al"
+BOT_VERSION = "2026-12-14-an"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4020,6 +4222,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("mode", None)
         return await hours_open(update, ctx)
 
+    if text == BTN_PROD and update.effective_user.id in ADMIN_IDS:
+        ctx.user_data.pop("mode", None)
+        return await update.message.reply_text("🧪 Производство", reply_markup=prod_kb())
+
     if text in (BTN_ADM_INF, BTN_ADM_CALC, BTN_ADM_IO) and update.effective_user.id in ADMIN_IDS:
         ctx.user_data.pop("mode", None)
         if text == BTN_ADM_INF:
@@ -4029,6 +4235,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data["mode"] = "inf_order"
             return await update.message.reply_text(ORDER_HINT)
         t, kb = io_home()
+        return await update.message.reply_text(t, reply_markup=kb)
+
+    if text == BTN_FORMS:
+        ctx.user_data.pop("mode", None)
+        t, kb = forms_home()
         return await update.message.reply_text(t, reply_markup=kb)
 
     if text == BTN_INFLIST:
@@ -4060,6 +4271,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # ---------- учёт рабочих часов ----------
     if mode in ("wh_in", "wh_edit", "wh_edit_val"):
         return await hours_text(update, ctx, text)
+
+    if mode in ("frm_fill", "frm_edit"):
+        return await on_form_text(update, ctx, text)
 
     if mode == "oq_retype":
         return await on_oq_text(update, ctx, text)
@@ -4290,7 +4504,7 @@ BTN_PREFIXES = [
 ]
 MODE_NAMES = {"rev": "✍️ Ввод в ревизию", "wh_in": "⏱ Ввод часов", "wh_edit": "⏱ Правка часов", "wh_edit_val": "⏱ Правка часов",
               "calc": "🧮 Расчёт", "inf_search": "🔎 Поиск настойки", "inf_vol": "🧪 Объём настойки",
-              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки", "ed_text": "✏️ Редактор рецептур", "ed_photo": "📷 Фото коктейля", "ord_add": "🛒 Добавление в заказ", "msg_admin": "📨 Сообщение админу", "adm_say": "✉️ Сообщение от бота", "io_rest": "📋 Заявка настойки", "oq_retype": "✍️ Уточнение позиции", "io_items": "📋 Заявка настойки", "reg_name": "📝 Регистрация в учёте часов", "reg_rate": "📝 Регистрация в учёте часов", "reg_pos": "📝 Регистрация в учёте часов", "wh_set": "⚙️ Профиль часов"}
+              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки", "ed_text": "✏️ Редактор рецептур", "ed_photo": "📷 Фото коктейля", "ord_add": "🛒 Добавление в заказ", "msg_admin": "📨 Сообщение админу", "adm_say": "✉️ Сообщение от бота", "frm_fill": "📝 Заполнение заявки", "frm_edit": "✏️ Бланк заявки", "io_rest": "📋 Заявка настойки", "oq_retype": "✍️ Уточнение позиции", "io_items": "📋 Заявка настойки", "reg_name": "📝 Регистрация в учёте часов", "reg_rate": "📝 Регистрация в учёте часов", "reg_pos": "📝 Регистрация в учёте часов", "wh_set": "⚙️ Профиль часов"}
 _act_writes = {"n": 0}
 
 def log_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

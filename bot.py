@@ -697,11 +697,13 @@ def main_reply_kb():
             [KeyboardButton(BTN_PREPS), KeyboardButton(BTN_ORD)],
             [KeyboardButton(BTN_HOURS)],
             [KeyboardButton(BTN_FORMS), KeyboardButton(BTN_WO)]]
+    if is_guest(_cur_uid.get()):             # гостям не показываем «Премиксы», «Заготовки», «Нужно заказать»
+        rows[1:4] = [[KeyboardButton(BTN_ALC), KeyboardButton(BTN_HOURS)]]
     if _cur_uid.get() in ADMIN_IDS:
         rows.append([KeyboardButton(BTN_PROD)])
     if MINIAPP_URL and not is_guest(_cur_uid.get()):
         rows.append([KeyboardButton("📱 Приложение", web_app=WebAppInfo(MINIAPP_URL))])
-    rows.append([KeyboardButton(BTN_REV), KeyboardButton(BTN_NASTOYKI)])
+    rows.append([KeyboardButton(BTN_REV)] + ([KeyboardButton(BTN_NASTOYKI)] if _cur_uid.get() in ADMIN_IDS else []))
     rows.append([KeyboardButton(BTN_CONTACT)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=False)
 
@@ -788,8 +790,8 @@ def start_dashboard(user) -> str:
         lines.append(f"🥫 Моя выработка за месяц: {ru(round(liters, 2))} л")
     return "\n".join(lines + ["", "Выбери раздел внизу 👇"])
 
-GUEST_CLOSED = {BTN_WO, BTN_FORMS, BTN_REV, BTN_PREPS, BTN_ORD, BTN_NASTOYKI, "📱 Приложение"}      # закрытые для гостей разделы
-GUEST_OK_CB = ("card|", "calc|", "list|", "alc|", "noop", "wh|", "msg|")
+GUEST_CLOSED = {BTN_CALC, BTN_WO, BTN_FORMS, BTN_REV, BTN_PREPS, BTN_ORD, BTN_NASTOYKI, "📱 Приложение"}      # закрытые для гостей разделы
+GUEST_OK_CB = ("card|", "list|card", "alc|", "noop", "wh|", "msg|")
 WRITE_ADMIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("✉️ Написать админу", callback_data="msg|admin")]])
 
 async def open_inf_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1390,7 +1392,7 @@ def _save_section_ids(ids: set):
     schedule_backup()
 
 def section_open(uid: int) -> bool:
-    return uid in ADMIN_IDS or uid in _load_section_ids()
+    return uid in ADMIN_IDS                  # «Системное» только для админов (пароль больше не открывает)
 
 def _lock_left(ctx, uid: int) -> int:
     """Сколько секунд ещё действует блокировка ввода пароля."""
@@ -2573,7 +2575,9 @@ def seed_prep_log():
             prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
 
 VERSION_FILE = _data("notified_version.json")
-UPDATE_NOTE = "Добавил раздел «Списания»"
+UPDATE_NOTE = "Обновил меню."
+
+NOTIFY_UPDATE = False      # True — при следующей новой версии бот напишет админам
 
 async def notify_update(app):
     """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
@@ -2581,6 +2585,8 @@ async def notify_update(app):
         return
     _write(VERSION_FILE, json.dumps({"version": BOT_VERSION}))       # метку — до отправки, чтобы не слать дважды
     schedule_backup()
+    if not NOTIFY_UPDATE:                                        # тихое обновление: никому не пишем
+        return
     n = await rem_send(app, f"Бот обновился.\n{UPDATE_NOTE}\n\nНажми /start, чтобы обновить меню.",
                        sorted(ADMIN_IDS), prefix="🔄 ")      # пока только админам; остальным — после проверки
     print(f"[обновление] сообщение отправлено: {n}")
@@ -3890,7 +3896,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-ao"
+BOT_VERSION = "2026-12-27-a"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4349,7 +4355,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data.pop("mode", None)
             return await update.message.reply_text("🔒 " + DENY_TEXT, reply_markup=main_reply_kb())
         gm = ctx.user_data.get("mode")
-        if gm not in (None, "calc", "msg_admin") and not str(gm).startswith(("wh_", "reg_")):
+        if gm not in (None, "msg_admin") and not str(gm).startswith(("wh_", "reg_")):
             ctx.user_data.pop("mode", None)
 
     if text == BTN_COCKTAILS:
@@ -4411,6 +4417,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if text == BTN_NASTOYKI:
         ctx.user_data.pop("mode", None)
+        if update.effective_user.id not in ADMIN_IDS:      # старая кнопка на клавиатуре
+            return await update.message.reply_text("🔒 " + DENY_TEXT, reply_markup=main_reply_kb())
         return await open_section(update, ctx)
 
     if ctx.user_data.get("mode") == "pw_section":

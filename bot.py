@@ -2689,7 +2689,7 @@ def alc_rev_line(e: dict, rv: dict) -> str:
                 return f"   📋 {str(sess.get('started_at', ''))[:5]} в ревизию сдали {ru(sess['items'][k]['volume_l'])} л"
     return ""
 
-def alc_entry_text(e: dict, rv: dict = None) -> str:
+def alc_entry_text(e: dict, rv: dict = None, supplier: bool = True) -> str:
     where = ", ".join(x for x in (e.get("country"), e.get("region")) if x)
     meta = " · ".join(x for x in (e.get("sugar"), where, e.get("grapes")) if x)
     lines = [f"• <b>{_hesc(e['name'])}</b>"]
@@ -2697,7 +2697,7 @@ def alc_entry_text(e: dict, rv: dict = None) -> str:
         lines.append("   " + _hesc(meta))
     if e.get("price") is not None:
         lines.append("   💰 " + f"{e['price']} ₽" + (f" за {e['per']}" if e.get("per") else ""))
-    if e.get("supplier"):
+    if supplier and e.get("supplier"):
         lines.append("   Поставщик: " + _hesc(e["supplier"]))
     if rv is not None and alc_rev_line(e, rv):
         lines.append(alc_rev_line(e, rv))
@@ -2705,7 +2705,7 @@ def alc_entry_text(e: dict, rv: dict = None) -> str:
 
 def alc_text(name: str, node: dict, stock: bool = True) -> str:
     rv = load_revisions() if stock else None
-    return f"{node.get('emoji', '🍷')} <b>{_hesc(name)}</b>\n\n" + "\n\n".join(alc_entry_text(e, rv) for e in node.get("entries", []))
+    return f"{node.get('emoji', '🍷')} <b>{_hesc(name)}</b>\n\n" + "\n\n".join(alc_entry_text(e, rv, supplier=stock) for e in node.get("entries", []))
 
 async def open_alc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     refresh_alc()

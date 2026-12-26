@@ -91,18 +91,18 @@
         "base_l": 1,
         "ingredients": [
           {
-            "name": "Ягода с/м",
-            "amount": null,
+            "name": "Облепиха с/м",
+            "amount": 1000,
             "unit": "г"
           },
           {
             "name": "Сахар",
-            "amount": null,
+            "amount": 130,
             "unit": "г"
           },
           {
             "name": "Вода",
-            "amount": null,
+            "amount": 250,
             "unit": "мл"
           },
           {

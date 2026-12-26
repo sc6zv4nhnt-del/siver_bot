@@ -292,112 +292,234 @@
  "Крепыш": {
   "emoji": "🥃",
   "items": {
-   "Водка": {
+   "Водка и дистилляты": {
     "emoji": "🍸",
     "entries": [
      {
       "name": "Чайковский",
+      "price": 238,
       "supplier": "Лудинг"
      },
      {
-      "name": "LAB 40",
+      "name": "ЛАБ 40",
+      "price": 258,
       "supplier": "Неско",
       "rev": "лаб 40"
      },
      {
-      "name": "LAB 50",
+      "name": "ЛАБ 50",
+      "price": 278,
       "supplier": "Неско",
       "rev": "лаб 50"
      },
      {
-      "name": "LAB 38 Ваниль & Бобы тонка",
+      "name": "ЛАБ 38 Ваниль-бобы тонка",
+      "price": 258,
       "supplier": "Неско",
       "rev": "лаб 38 ваниль бобы тонка"
      },
      {
-      "name": "LAB 38 Чёрная смородина & Бузина",
+      "name": "ЛАБ 38 Чёрная смородина-бузина",
+      "price": 258,
       "supplier": "Неско",
       "rev": "лаб 38 смородина бузина"
      },
      {
-      "name": "LAB 38 Груша & Айва",
+      "name": "ЛАБ 38 Груша и айва",
+      "price": 258,
       "supplier": "Неско",
       "rev": "лаб 38 груша айва"
      },
      {
       "name": "Онегин",
+      "price": 358,
       "supplier": "Симпл"
      },
      {
-      "name": "Grey Goose",
+      "name": "Серый гусь",
+      "price": 558,
       "supplier": "Неско"
+     },
+     {
+      "name": "Чача Асканелли Голд / Платинум",
+      "price": 278
+     },
+     {
+      "name": "Хлебник",
+      "price": 398
+     }
+    ]
+   },
+   "Ликёры и горькие настойки": {
+    "emoji": "🍒",
+    "entries": [
+     {
+      "name": "Белуга Хантинг Берри",
+      "price": 298
+     },
+     {
+      "name": "Егермейстер",
+      "price": 378
+     },
+     {
+      "name": "Кампари",
+      "price": 378
+     }
+    ]
+   },
+   "Крепленые вина, вермуты, аперитивы": {
+    "emoji": "🍷",
+    "entries": [
+     {
+      "name": "Аперол",
+      "price": 378,
+      "per": "40 мл"
+     },
+     {
+      "name": "Портвейн Копке Тони",
+      "price": 298,
+      "per": "40 мл"
+     },
+     {
+      "name": "Сарти Роза",
+      "price": 428,
+      "per": "40 мл"
+     },
+     {
+      "name": "Херес Элеганте Крим",
+      "price": 298,
+      "per": "40 мл"
+     },
+     {
+      "name": "Берто Вермут ди Торино",
+      "price": 398,
+      "per": "40 мл"
      }
     ]
    },
    "Виски": {
     "emoji": "🥃",
-    "items": {
-     "Шотландия": {
-      "emoji": "🥃",
-      "entries": [
-       {
-        "name": "Ballantine's Finest",
-        "supplier": "Неско"
-       },
-       {
-        "name": "Loch Lomond, Reserve Blend",
-        "supplier": "Ладога"
-       },
-       {
-        "name": "Chivas Regal 12",
-        "supplier": "Дитрейд"
-       },
-       {
-        "name": "Auchentoshan American Oak 12 y.o.",
-        "supplier": "Неско"
-       },
-       {
-        "name": "Singleton 12",
-        "supplier": "Неско"
-       }
-      ]
-     },
-     "Ирландия": {
-      "emoji": "☘️",
-      "entries": [
-       {
-        "name": "Jameson",
-        "supplier": "Дитрейд"
-       },
-       {
-        "name": "Hinch Distillers Cut Irish Whiskey",
-        "supplier": "Грейп"
-       },
-       {
-        "name": "Born Irish",
-        "supplier": "Неско"
-       }
-      ]
-     }
-    }
-   },
-   "Коньяк и бренди": {
-    "emoji": "🍇",
     "entries": [
      {
-      "name": "Roullet V.S.",
-      "supplier": "Ладога"
+      "name": "Бэллантайнс Файнест",
+      "price": 398,
+      "supplier": "Неско"
      },
      {
-      "name": "Courvoisier VS",
+      "name": "Чивас Ригал 12 лет",
+      "price": 598,
       "supplier": "Дитрейд"
      },
      {
-      "name": "Courvoisier VSOP",
+      "name": "Джемесон",
+      "price": 428,
+      "supplier": "Дитрейд"
+     },
+     {
+      "name": "Джим Бим",
+      "price": 398
+     },
+     {
+      "name": "Loch Lomond, Reserve Blend",
+      "supplier": "Ладога"
+     },
+     {
+      "name": "Auchentoshan American Oak 12 y.o.",
+      "supplier": "Неско"
+     },
+     {
+      "name": "Singleton 12",
+      "supplier": "Неско"
+     },
+     {
+      "name": "Hinch Distillers Cut Irish Whiskey",
+      "supplier": "Грейп"
+     },
+     {
+      "name": "Born Irish",
+      "supplier": "Неско"
+     }
+    ]
+   },
+   "Текила": {
+    "emoji": "🌵",
+    "entries": [
+     {
+      "name": "Пуэбло Вьехо Бланко",
+      "price": 428
+     },
+     {
+      "name": "Пуэбло Вьехо Репосадо",
+      "price": 568
+     }
+    ]
+   },
+   "Бренди и коньяк": {
+    "emoji": "🍇",
+    "entries": [
+     {
+      "name": "Асканелли 5 лет",
+      "price": 298,
+      "per": "40 мл"
+     },
+     {
+      "name": "Руллье VS",
+      "price": 498,
+      "per": "40 мл",
+      "supplier": "Ладога"
+     },
+     {
+      "name": "Курвуазье VS",
+      "price": 878,
+      "per": "40 мл",
+      "supplier": "Дитрейд"
+     },
+     {
+      "name": "Курвуазье VSOP",
+      "price": 998,
+      "per": "40 мл",
       "supplier": "Дитрейд"
      },
      {
       "name": "Baron Otard XO"
+     }
+    ]
+   },
+   "Ром": {
+    "emoji": "🏝",
+    "entries": [
+     {
+      "name": "Пунтакана Клаб Сильвер Драй",
+      "price": 298
+     },
+     {
+      "name": "Гавана Клаб Аньехо 3 года",
+      "price": 358
+     },
+     {
+      "name": "Гавана Клаб Аньехо 7 лет",
+      "price": 428
+     }
+    ]
+   },
+   "Джин": {
+    "emoji": "🫒",
+    "entries": [
+     {
+      "name": "Иллюминатор",
+      "price": 278
+     },
+     {
+      "name": "Хопперс Оригинал",
+      "price": 278
+     },
+     {
+      "name": "Хопперс Мандарин-розмарин",
+      "price": 278
+     },
+     {
+      "name": "Хопперс Лаванда-чабрец",
+      "price": 278
      }
     ]
    }

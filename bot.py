@@ -463,8 +463,11 @@ def _guest_names(items: list) -> list:
 
 def guest_card_text(name: str) -> str:
     c = COCKTAILS[name]
-    names = [i["name"] for i in c.get("serving", [])]
-    return f"{c.get('emoji', '🍸')} {name}\n\nИнгредиенты:\n" + ("\n".join(f"• {n}" for n in names) or EMPTY_CARD)
+    names = _guest_names(c.get("serving", []))
+    text = f"{c.get('emoji', '🍸')} {name}\n\nИнгредиенты:\n" + ("\n".join(f"• {n}" for n in names) or "—")
+    if c.get("guest_method"):
+        text += "\n\n" + c["guest_method"]
+    return text
 
 def guest_recipe_text(name: str, ml: float) -> str:
     c = COCKTAILS[name]
@@ -840,6 +843,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if d.startswith("alc|"):
         return await on_alc_button(q, ctx, d)
+
+    if d.startswith("oq|"):
+        return await on_oq_button(q, ctx, d)
+
+    if d.startswith("usr|"):
+        return await on_usr_button(q, ctx, d)
 
     if d.startswith("io|"):
         return await on_io_button(q, ctx, d)
@@ -1844,7 +1853,30 @@ def order_text(text: str) -> str:
             problems.append(f"• {line.strip()} — у «{found[0]}» не заполнен состав")
         else:
             accepted[found[0]] = accepted.get(found[0], 0) + parsed[1]
+    return order_calc(accepted, problems)
 
+ORDER_CATS = [
+    ("🥃 Алкоголь", ("водка", "джин", "ром ", "виски", "коньяк", "вино", "ликёр", "ликер", "вермут", "настойка",
+                     "текила", "херес", "мараскино", "ангостура", "бренди", "игристое", "шампан", "бурбон")),
+    ("🍓 Ягоды", ("малина", "клюква", "смородин", "вишн", "облепих", "клубник", "брусник", "черник", "черноплод",
+                  "ягод", "шиповник", "гранат")),
+    ("🍋 Фрукты и овощи", ("лимон", "лайм", "апельсин", "грейпфрут", "яблок", "груш", "манго", "ананас", "мандарин",
+                           "огурец", "морков", "свёкл", "чеснок", "имбир", "хрен", "томат", "чили", "мята", "базилик",
+                           "розмарин", "укроп", "лемонграсс", "сумах")),
+]
+ORDER_OTHER = "🧂 Прочее"
+
+def ing_group(name: str) -> int:
+    low = name.lower()
+    if "лист" in low:                    # «Лист чёрной смородины» — не ягода
+        return len(ORDER_CATS)
+    for idx, (_, keys) in enumerate(ORDER_CATS):
+        if any(k in low for k in keys):
+            return idx
+    return len(ORDER_CATS)
+
+def order_calc(accepted: dict, problems=()) -> str:
+    problems, notes, totals = list(problems), [], {}
     for name, liters in accepted.items():
         c = INFUSIONS[name]
         if not c.get("ingredients"):
@@ -1872,10 +1904,23 @@ def order_text(text: str) -> str:
         out += ["⚠️ НЕ ПОСЧИТАНО:"] + problems + [""]
     if not accepted:
         return "\n".join(out + ["Считать нечего."])
-    out += ["🧾 Заявка:"] + [f"• {n} — {ru(v)} л ({bottles_text(v)})" for n, v in accepted.items()]
-    out += [f"Всего: {ru(sum(accepted.values()))} л ({bottles_text(sum(accepted.values()))})", "", "🛒 Ингредиенты:"]
-    order = sorted(totals.items(), key=lambda x: (x[0][1] != "л", -x[1]))
-    out += [f"• {ing} — {fmt_inf_amount(a, unit)}" for (ing, unit), a in order]
+    out += ["🧾 Заявка:"] + [f"• {n} — {ru(v)} л" for n, v in accepted.items()]
+    out += [f"Всего: {ru(sum(accepted.values()))} л", "", "🛒 Ингредиенты:"]
+    groups = {}
+    for (ing, unit), a in totals.items():
+        groups.setdefault(ing_group(ing), []).append((ing, unit, a))
+    titles = [t for t, _ in ORDER_CATS] + [ORDER_OTHER]
+    for gi, title in enumerate(titles):
+        rows = sorted(groups.get(gi, []), key=lambda x: x[0].casefold())
+        if not rows:
+            continue
+        out += ["", f"{title}:"]
+        for ing, unit, a in rows:
+            if ing.lower().startswith("меллер"):                         # одна штука ≈ 0,038 кг
+                txt = f"{round(a / 0.038)} шт." if unit == "шт" else f"{fmt_inf_amount(a, unit)} (≈ {round(a / 0.038)} шт.)"
+            else:
+                txt = fmt_inf_amount(a, unit)
+            out.append(f"• {ing} — {txt}")
     if notes:
         out += [""] + notes
     return "\n".join(out)
@@ -2500,7 +2545,7 @@ def seed_prep_log():
             prep_log_add({"ts": "22.12.2026 12:00:00", "op": "add", "id": rid, "who": who, "prep": prep, "liters": liters})
 
 VERSION_FILE = _data("notified_version.json")
-UPDATE_NOTE = "Новое: учёт часов для всех, раздел «Настойки», количество бутылок в расчётах и кнопка «Связь с администратором»."
+UPDATE_NOTE = "Добавил крепкий алкоголь и цены в меню"
 
 async def notify_update(app):
     """Один раз на каждую новую версию пишет всем участникам бота, что нужно нажать /start."""
@@ -2849,20 +2894,23 @@ def io_label(f: dict) -> str:
 def io_text(o: dict) -> str:
     st, pk, n = io_progress(o)
     lines = [f"📋 {o['rest']} · заявка от {o['ts'][:5]}"] + ([f"добавил: {o['by']}"] if o["by"] else []) + [
-        "", f"{'✅' if o['set'] else '⬜'} Поставлена    {'✅' if o['pack'] else '⬜'} Упакована", ""]
-    lines += [f"• {n} — {ru(l)} л ({bottles_text(l)})" for n, l in o["items"]]
-    t = io_total(o)
-    return "\n".join(lines + ["", f"Всего: {ru(t)} л ({bottles_text(t)})"])
+        "", "⬜ не начата · 📌 поставлена · 📦 упакована", ""]
+    for k, (name, l) in enumerate(o["items"]):
+        lines.append(f"{name} — {ru(l)} л · {io_label(o['flags'].get(k, {}))}")
+    return "\n".join(lines + ["", f"Всего: {ru(io_total(o))} л", f"Поставлено {st}/{n} · упаковано {pk}/{n}"])
 
 def io_kb(o: dict):
     i, back = o["id"], "closed" if o["closed"] else "open"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{'✅' if o['set'] else '⬜'} Поставлена", callback_data=f"io|f|{i}|set"),
-         InlineKeyboardButton(f"{'✅' if o['pack'] else '⬜'} Упакована", callback_data=f"io|f|{i}|pack")],
-        [InlineKeyboardButton("🧮 Ингредиенты", callback_data=f"io|ing|{i}")],
-        [InlineKeyboardButton("↩️ Открыть снова" if o["closed"] else "🔒 Закрыть заявку", callback_data=f"io|c|{i}"),
-         InlineKeyboardButton("🗑 Удалить", callback_data=f"io|del|{i}")],
-        [InlineKeyboardButton("← К списку", callback_data=f"io|l|{back}")]])
+    st, pk, n = io_progress(o)
+    rows = [[InlineKeyboardButton(f"{name[:24]} · {io_label(o['flags'].get(k, {}))}", callback_data=f"io|if|{i}|{k}|cyc")]
+            for k, (name, _) in enumerate(o["items"])]
+    rows += [[InlineKeyboardButton("📌 Все поставлены", callback_data=f"io|all|{i}|set"),
+              InlineKeyboardButton("📦 Все упакованы", callback_data=f"io|all|{i}|pack")],
+             [InlineKeyboardButton("🧮 Ингредиенты", callback_data=f"io|ing|{i}")],
+             [InlineKeyboardButton("↩️ Открыть снова" if o["closed"] else ("🔒 Закрыть заявку ✅" if pk == n else "🔒 Закрыть заявку"), callback_data=f"io|c|{i}"),
+              InlineKeyboardButton("🗑 Удалить", callback_data=f"io|del|{i}")],
+             [InlineKeyboardButton("← К списку", callback_data=f"io|l|{back}")]]
+    return InlineKeyboardMarkup(rows)
 
 def io_home():
     n_open, n_closed = len(io_orders(False)), len(io_orders(True))
@@ -2922,8 +2970,20 @@ async def on_io_button(q, ctx, d: str):
     if o is None:
         t, kb = io_home()
         return await q.edit_message_text("Такой заявки уже нет.\n\n" + t, reply_markup=kb)
-    if act == "f" and p[3] in ("set", "pack"):
-        io_log({"op": "flag", "id": arg, "f": p[3], "v": not o[p[3]], "by": ord_actor(q.from_user)})
+    if act == "if" and len(p) > 4 and p[4] == "cyc":
+        k = int(p[3])
+        f = o["flags"].get(k, {})
+        s0, p0 = bool(f.get("set")), bool(f.get("pack"))
+        ns, np_ = (True, False) if not s0 and not p0 else ((True, True) if s0 and not p0 else (False, False))
+        io_log({"op": "iflag", "id": arg, "i": k, "f": "set", "v": ns, "by": ord_actor(q.from_user)})
+        io_log({"op": "iflag", "id": arg, "i": k, "f": "pack", "v": np_, "by": ord_actor(q.from_user)})
+    elif act == "if" and len(p) > 4 and p[4] in ("set", "pack"):
+        k = int(p[3])
+        io_log({"op": "iflag", "id": arg, "i": k, "f": p[4], "v": not o["flags"].get(k, {}).get(p[4], False), "by": ord_actor(q.from_user)})
+    elif act == "all" and p[3] in ("set", "pack"):
+        every = all(o["flags"].get(k, {}).get(p[3]) for k in range(len(o["items"])))
+        for k in range(len(o["items"])):
+            io_log({"op": "iflag", "id": arg, "i": k, "f": p[3], "v": not every, "by": ord_actor(q.from_user)})
     elif act == "c":
         io_log({"op": "close", "id": arg, "v": not o["closed"], "by": ord_actor(q.from_user)})
     elif act == "del":
@@ -2951,8 +3011,111 @@ async def on_io_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
         ctx.user_data.update(mode="io_items", io_rest=text)
         return await update.message.reply_text(f"Заявка «{text}». Пришли настойки: каждая с новой строки и литры.")
     ctx.user_data.pop("mode", None)
-    o = next(x for x in io_orders() if x["id"] == rid)
-    await update.message.reply_text("✅ Заявка сохранена.\n\n" + io_text(o), reply_markup=io_kb(o))
+    await order_flow(update.message, ctx, text, "io", {"rest": ctx.user_data.get("io_rest", "?"), "by": ord_actor(update.effective_user)})
+
+# ---------- Системное → «👥 Участники» (только админы) ----------
+BAN_FILE = _data("banned.json")
+
+def load_banned() -> set:
+    try:
+        with open(BAN_FILE, encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+def save_banned(ids: set):
+    tmp = BAN_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(ids), f)
+    os.replace(tmp, BAN_FILE)
+    schedule_backup()
+
+def _last_seen() -> dict:
+    seen = {}
+    for ln in _read_text(ACTIVITY_FILE).splitlines():
+        e = _json(ln, {})
+        if e.get("uid"):
+            seen[int(e["uid"])] = e
+    return seen
+
+def role_of(uid: int) -> str:
+    if uid in ADMIN_IDS:
+        return "👑 админ"
+    if uid in load_banned():
+        return "🚫 заблокирован"
+    if uid in STATIC_ALLOWED or uid in load_allowed():
+        return "✅ полный доступ"
+    if uid in load_guests():
+        return "👤 гость"
+    return "⏳ без доступа"
+
+def _participants() -> list:
+    refresh_workers()
+    seen = _last_seen()
+    ids = set(ADMIN_IDS) | set(STATIC_ALLOWED) | load_allowed() | load_guests() | load_banned()
+    ids |= {w["id"] for w in WORKERS.values() if w.get("id")}
+    order = {"👑": 0, "✅": 1, "👤": 2, "⏳": 3, "🚫": 4}
+    out = []
+    for uid in ids:
+        wk = next((w for w in WORKERS.values() if w.get("id") == uid), None)
+        name = (wk or {}).get("name") or seen.get(uid, {}).get("name") or str(uid)
+        out.append((uid, name, role_of(uid)))
+    return sorted(out, key=lambda x: (order.get(x[2][:2].strip(), 9), x[1].casefold()))
+
+def usr_home():
+    rows = [[InlineKeyboardButton(f"{r} {n}", callback_data=f"usr|p|{u}")] for u, n, r in _participants()]
+    rows.append([InlineKeyboardButton("← Назад", callback_data="inf|menu")])
+    return f"👥 Участники · {len(rows) - 1}", InlineKeyboardMarkup(rows)
+
+def usr_card(uid: int):
+    refresh_workers()
+    seen = _last_seen().get(uid, {})
+    wk = next((w for w in WORKERS.values() if w.get("id") == uid), None)
+    name = (wk or {}).get("name") or seen.get("name") or str(uid)
+    lines = [f"👤 {name}", f"ID: {uid}", f"Роль: {role_of(uid)}"]
+    if wk:
+        lines.append(f"Должность: {wk.get('position') or '—'} · ставка {rate_of(next(k for k, w in WORKERS.items() if w is wk))} ₽/ч")
+    if seen:
+        lines.append(f"Последнее действие: {str(seen.get('ts', ''))[5:16]} · {str(seen.get('text', ''))[:50]}")
+    rows = [[InlineKeyboardButton("📜 Действия", callback_data=f"usr|log|{uid}"),
+             InlineKeyboardButton("✉️ Написать от имени бота", callback_data=f"usr|say|{uid}")],
+            [InlineKeyboardButton("👤 Профиль Telegram", url=f"tg://user?id={uid}")]]
+    if uid not in ADMIN_IDS:
+        rows.append([InlineKeyboardButton("✅ Полный доступ", callback_data=f"usr|role|{uid}|full"),
+                     InlineKeyboardButton("👤 Гость", callback_data=f"usr|role|{uid}|guest")])
+        rows.append([InlineKeyboardButton("✅ Разбанить" if uid in load_banned() else "🚫 Забанить",
+                                          callback_data=f"usr|ban|{uid}")])
+    rows.append([InlineKeyboardButton("← Участники", callback_data="usr|home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+async def on_usr_button(q, ctx, d: str):
+    if q.from_user.id not in ADMIN_IDS:
+        return await q.answer("🔒 " + DENY_TEXT, show_alert=True)
+    ctx.user_data.pop("mode", None)
+    p = d.split("|")
+    act, arg = p[1], (p[2] if len(p) > 2 else "")
+    if act == "home":
+        t, kb = usr_home()
+        return await q.edit_message_text(t, reply_markup=kb)
+    if not arg.lstrip("-").isdigit():
+        return
+    uid = int(arg)
+    if act == "role" and uid not in ADMIN_IDS and uid not in STATIC_ALLOWED:
+        set_level(uid, "full" if p[3] == "full" else "guest")
+    elif act == "ban" and uid not in ADMIN_IDS:
+        bans = load_banned()
+        bans.symmetric_difference_update({uid})
+        save_banned(bans)
+    elif act == "log":
+        rows = [e for e in (_json(ln, {}) for ln in _read_text(ACTIVITY_FILE).splitlines()) if e.get("uid") == uid][-20:]
+        body = "\n".join(f"{str(e.get('ts', ''))[5:16]} · {e.get('kind', '')} · {str(e.get('text', ''))[:60]}" for e in rows) or "Действий нет."
+        return await q.edit_message_text(f"📜 Действия · {uid}\n\n{body}", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("← Назад", callback_data=f"usr|p|{uid}")]]))
+    elif act == "say":
+        ctx.user_data.update(mode="adm_say", say_uid=uid)
+        return await q.message.reply_text(f"✉️ Напиши текст. Он уйдёт пользователю {uid} от имени бота.")
+    t, kb = usr_card(uid)
+    await q.edit_message_text(t, reply_markup=kb)
 
 async def open_section(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -3388,7 +3551,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-14-ah"
+BOT_VERSION = "2026-12-14-al"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4127,7 +4290,7 @@ BTN_PREFIXES = [
 ]
 MODE_NAMES = {"rev": "✍️ Ввод в ревизию", "wh_in": "⏱ Ввод часов", "wh_edit": "⏱ Правка часов", "wh_edit_val": "⏱ Правка часов",
               "calc": "🧮 Расчёт", "inf_search": "🔎 Поиск настойки", "inf_vol": "🧪 Объём настойки",
-              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки", "ed_text": "✏️ Редактор рецептур", "ed_photo": "📷 Фото коктейля", "ord_add": "🛒 Добавление в заказ", "msg_admin": "📨 Сообщение админу", "io_rest": "📋 Заявка настойки", "io_items": "📋 Заявка настойки", "reg_name": "📝 Регистрация в учёте часов", "reg_rate": "📝 Регистрация в учёте часов", "reg_pos": "📝 Регистрация в учёте часов", "wh_set": "⚙️ Профиль часов"}
+              "inf_order": "🧾 Заявка на настойки", "prep_vol": "🥫 Объём заготовки", "ed_text": "✏️ Редактор рецептур", "ed_photo": "📷 Фото коктейля", "ord_add": "🛒 Добавление в заказ", "msg_admin": "📨 Сообщение админу", "adm_say": "✉️ Сообщение от бота", "io_rest": "📋 Заявка настойки", "oq_retype": "✍️ Уточнение позиции", "io_items": "📋 Заявка настойки", "reg_name": "📝 Регистрация в учёте часов", "reg_rate": "📝 Регистрация в учёте часов", "reg_pos": "📝 Регистрация в учёте часов", "wh_set": "⚙️ Профиль часов"}
 _act_writes = {"n": 0}
 
 def log_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

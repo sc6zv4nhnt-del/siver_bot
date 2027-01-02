@@ -1876,22 +1876,17 @@ def inf_recipe_text(name: str, liters: float) -> str:
     return "\n".join(lines)
 
 def inf_search(query: str):
-    """Названия настоек, подходящие под запрос: слова запроса — начало слов названия (с опечатками)."""
-    q_words = [w for w in canon(query)[2] if w]
-    if not q_words:
+    """Настойки, в названии которых есть всё набранное («черн», «мал»). Если таких нет — ищем с опечатками."""
+    norm = lambda t: t.lower().replace("ё", "е")
+    parts = re.findall(r"[a-zа-я0-9]+", norm(query))
+    if not parts:
         return []
-    found = []
+    found = [n for n in INFUSIONS if all(p in norm(n) for p in parts)]
+    if found:
+        return found
     for name in INFUSIONS:
-        n_words = canon(name)[2] + [w for w in re.findall(r"[a-zа-я0-9]+", name.lower())]
-        ok = True
-        for qw in q_words:
-            if not any(nw.startswith(qw) or qw.startswith(nw) and len(nw) >= 4
-                       or (len(qw) >= 4 and len(nw) >= 4
-                           and difflib.SequenceMatcher(None, qw, nw).ratio() >= SIMILARITY)
-                       for nw in n_words):
-                ok = False
-                break
-        if ok:
+        words = re.findall(r"[a-zа-я0-9]+", norm(name))
+        if all(any(len(p) >= 4 and difflib.SequenceMatcher(None, p, w[:len(p)]).ratio() >= SIMILARITY for w in words) for p in parts):
             found.append(name)
     return found
 
@@ -2159,7 +2154,7 @@ async def on_oq_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     p.update(line=clean, liters=liters, opts=found[:6])
     await update.message.reply_text(oq_text(p), reply_markup=oq_kb(qid, p))
 
-INF_HINT = "Выбери настойку из списка или напиши название для поиска 👇"
+INF_HINT = "Выбери настойку или напиши часть названия, например «черн» 👇"
 
 def section_kb(uid: int = 0):
     rows = []
@@ -2210,7 +2205,7 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
     mode = ctx.user_data.get("mode")
     if mode == "inf_order":
         return await order_flow(update.message, ctx, text, "calc")
-    if mode == "inf_vol":
+    if mode == "inf_vol" and re.search(r"\d", text):       # без цифр — это новый поиск, а не объём
         name = ctx.user_data.get("inf_pending")
         if not name or name not in INFUSIONS:
             ctx.user_data["mode"] = "inf_search"
@@ -2224,6 +2219,7 @@ async def on_infusion_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("← К списку", callback_data="inf|page|0")]]))
     # поиск
+    ctx.user_data["mode"] = "inf_search"
     found = inf_search(text)
     if not found:
         return await update.message.reply_text(
@@ -3051,7 +3047,7 @@ def io_text(o: dict) -> str:
 def io_kb(o: dict):
     i, back = o["id"], "closed" if o["closed"] else "open"
     st, pk, n = io_progress(o)
-    rows = [[InlineKeyboardButton(f"{io_label(o['flags'].get(k, {}))[0]} {name} · {ru(l)} л", callback_data=f"io|if|{i}|{k}|cyc")]
+    rows = [[InlineKeyboardButton(f"{io_label(o['flags'].get(k, {}))[0]} {name} · {ru(l)} л", callback_data=f"io|pos|{i}|{k}")]
             for k, (name, l) in enumerate(o["items"])]
     rows += [[InlineKeyboardButton("📌 Все поставлены", callback_data=f"io|all|{i}|set"),
               InlineKeyboardButton("📦 Все упакованы", callback_data=f"io|all|{i}|pack")],
@@ -3120,7 +3116,25 @@ async def on_io_button(q, ctx, d: str):
     if o is None:
         t, kb = io_home()
         return await q.edit_message_text("Такой заявки уже нет.\n\n" + t, reply_markup=kb)
-    if act == "if" and len(p) > 4 and p[4] == "cyc":
+    if act == "pos":
+        k = int(p[3])
+        if k >= len(o["items"]):
+            return
+        name, liters = o["items"][k]
+        refresh_infusions()
+        body = (inf_recipe_text(name, liters) if INFUSIONS.get(name, {}).get("ingredients")
+                else f"«{name}» — {ru(liters)} л\nСостав не заполнен.")
+        return await q.edit_message_text(
+            f"{body}\n\n{o['rest']} · сейчас: {io_label(o['flags'].get(k, {}))}", reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("📌 Поставлена", callback_data=f"io|st|{arg}|{k}|set"),
+                  InlineKeyboardButton("📦 Упакована", callback_data=f"io|st|{arg}|{k}|pack")],
+                 [InlineKeyboardButton("⬜ Не начата", callback_data=f"io|st|{arg}|{k}|none")],
+                 [InlineKeyboardButton("← К заявке", callback_data=f"io|o|{arg}")]]))
+    if act == "st":
+        k = int(p[3])
+        for flag, value in (("set", p[4] in ("set", "pack")), ("pack", p[4] == "pack")):
+            io_log({"op": "iflag", "id": arg, "i": k, "f": flag, "v": value, "by": ord_actor(q.from_user)})
+    elif act == "if" and len(p) > 4 and p[4] == "cyc":
         k = int(p[3])
         f = o["flags"].get(k, {})
         s0, p0 = bool(f.get("set")), bool(f.get("pack"))
@@ -3437,7 +3451,8 @@ async def on_prod_button(q, ctx, d: str):
     back = InlineKeyboardMarkup([[InlineKeyboardButton("← Назад", callback_data="prod|home")]])
     if act == "inf":
         refresh_infusions()
-        return await q.edit_message_text(f"🧪 Настойки · {len(INFUSIONS)}. Выбери 👇", reply_markup=inf_kb(list(INFUSIONS), 0))
+        ctx.user_data["mode"] = "inf_search"
+        return await q.edit_message_text(f"🧪 Настойки · {len(INFUSIONS)}\n{INF_HINT}", reply_markup=inf_kb(list(INFUSIONS), 0))
     if act == "calc":
         ctx.user_data["mode"] = "inf_order"
         return await q.edit_message_text(ORDER_HINT, reply_markup=back)
@@ -4109,7 +4124,7 @@ async def restore_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     schedule_backup()
     await update.message.reply_text(f"✅ Часы объединены ({info}).")
 
-BOT_VERSION = "2026-12-29-a"
+BOT_VERSION = "2027-01-02-a"
 _last_err = {"t": 0.0}
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4148,6 +4163,7 @@ async def on_start_notice(app):
     restored = await restore_from_telegram(app)
     global _rem_task
     seed_prep_log()
+    seed_hours()
     asyncio.create_task(notify_update(app))
     _rem_task = asyncio.create_task(reminder_loop(app))
     try:
@@ -4163,6 +4179,13 @@ async def on_start_notice(app):
                 await app.bot.send_message(admin, restored)
             except Exception as e:
                 print(f"[запуск] не написал админу {admin}: {e}")
+
+def seed_hours():
+    """Разовая запись по просьбе админа: Тимофей, 31.12.2026 — 6 ч (повторно не добавляется)."""
+    key, date_iso, mark = "tim", "2026-12-31", "seed:2026-12-31"
+    if mark in _read_text(HOURS_LOG) or date_iso in load_hours().get(key, {}):
+        return
+    set_hours(key, BASE_WORKERS[key]["id"], date_iso, 6, "set", mark)
 
 def parse_hours(text: str):
     m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*(?:ч|час\w*|h)?\s*", text.lower())
@@ -4184,6 +4207,13 @@ def parse_edit(text: str, today):
         d = datetime(year, int(mm), int(dd)).date()
     except ValueError:
         return "Такой даты нет."
+    if d > today and not yy:                       # «31.12», введённое в январе, — это прошлый год
+        try:
+            prev = d.replace(year=d.year - 1)
+        except ValueError:
+            prev = None
+        if prev and (today - prev).days <= 92:
+            d = prev
     if d > today:
         return "Эта дата ещё не наступила."
     h = float(hh.replace(",", "."))
@@ -4596,7 +4626,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("mode", None)
         if text == BTN_ADM_INF:
             refresh_infusions()
-            return await update.message.reply_text(f"🧪 Настойки · {len(INFUSIONS)}. Выбери 👇", reply_markup=inf_kb(list(INFUSIONS), 0))
+            ctx.user_data["mode"] = "inf_search"
+            return await update.message.reply_text(f"🧪 Настойки · {len(INFUSIONS)}\n{INF_HINT}", reply_markup=inf_kb(list(INFUSIONS), 0))
         if text == BTN_ADM_CALC:
             ctx.user_data["mode"] = "inf_order"
             return await update.message.reply_text(ORDER_HINT)
